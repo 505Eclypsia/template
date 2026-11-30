@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,9 +24,9 @@ const (
 )
 
 const (
-	RequestSuccess   = "success"
-	RequestError     = "error"
-	RequestCancelled = "cancelled"
+	RequestSuccess = "success"
+	RequestError   = "error"
+	RequestDropped = "dropped"
 )
 
 type tripRepository interface {
@@ -40,8 +41,6 @@ type metrics interface {
 	IncStaleCheck(ctx context.Context, result string)
 	IncPositionRequest(ctx context.Context, result string)
 	RecordPositionRequestDuration(ctx context.Context, d time.Duration, result string)
-	AddQueueSize(ctx context.Context, delta int64)
-	AddActiveWorkers(ctx context.Context, delta int64)
 }
 
 type Ticker interface {
@@ -99,11 +98,12 @@ type Worker struct {
 	pending map[uuid.UUID]uint64
 	seq     uint64
 
-	started    bool
-	scanCancel context.CancelFunc
-	workCancel context.CancelFunc
-	scanWG     sync.WaitGroup
-	workersWG  sync.WaitGroup
+	started       bool
+	scanCancel    context.CancelFunc
+	workCancel    context.CancelFunc
+	scanWG        sync.WaitGroup
+	workersWG     sync.WaitGroup
+	activeWorkers atomic.Int64
 }
 
 func New(
@@ -197,6 +197,14 @@ func (w *Worker) Cancel(tripID uuid.UUID) {
 	w.mu.Unlock()
 }
 
+func (w *Worker) QueueSize() int {
+	return len(w.queue)
+}
+
+func (w *Worker) ActiveWorkers() int64 {
+	return w.activeWorkers.Load()
+}
+
 func (w *Worker) runScanner(ctx context.Context) {
 	defer w.scanWG.Done()
 
@@ -244,11 +252,11 @@ func (w *Worker) enqueue(ctx context.Context, trip model.StaleTrip, link trace.L
 
 	select {
 	case w.queue <- t:
-		w.metrics.AddQueueSize(ctx, 1)
 		w.metrics.IncStaleCheck(ctx, CheckQueued)
 	default:
 		w.release(trip.TripID, gen)
 		w.metrics.IncStaleCheck(ctx, CheckDropped)
+		w.metrics.IncPositionRequest(ctx, RequestDropped)
 		w.logger.Warn("position queue is full, trip dropped",
 			"trip_id", trip.TripID, "queue_size", w.cfg.QueueSize)
 	}
@@ -258,20 +266,18 @@ func (w *Worker) runWorker(ctx context.Context) {
 	defer w.workersWG.Done()
 
 	for t := range w.queue {
-		w.metrics.AddQueueSize(ctx, -1)
 		w.process(ctx, t)
 	}
 }
 
 func (w *Worker) process(ctx context.Context, t task) {
 	if !w.isCurrent(t.tripID, t.gen) {
-		w.metrics.IncPositionRequest(ctx, RequestCancelled)
 		return
 	}
 	defer w.release(t.tripID, t.gen)
 
-	w.metrics.AddActiveWorkers(ctx, 1)
-	defer w.metrics.AddActiveWorkers(ctx, -1)
+	w.activeWorkers.Add(1)
+	defer w.activeWorkers.Add(-1)
 
 	ctx, span := w.tracer.Start(ctx, "positions.request", trace.WithLinks(t.link))
 	defer span.End()

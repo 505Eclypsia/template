@@ -5,12 +5,12 @@ import (
 	"github.com/505Eclypsia/template/internal/model"
 )
 
-func convertJSONToModel(req *api.CreateTripPositionJSONRequestBody, tripID api.TripId) model.TripPosition {
+func convertJSONToModel(req *CreateTripPositionJSONRequestBody, tripID api.TripId) model.TripPosition {
 	return model.TripPosition{
 		TripID:     tripID,
-		Latitude:   req.Coordinates.Latitude,
-		Longitude:  req.Coordinates.Longitude,
-		RecordedAt: req.RecordedAt,
+		Latitude:   *req.Coordinates.Latitude,
+		Longitude:  *req.Coordinates.Longitude,
+		RecordedAt: *req.RecordedAt,
 	}
 }
 

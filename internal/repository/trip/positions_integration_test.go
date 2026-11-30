@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	domain "github.com/505Eclypsia/template/internal/domain/trip"
 	"github.com/505Eclypsia/template/internal/infra/postgres/transaction"
 	"github.com/505Eclypsia/template/internal/model"
 	repoTrip "github.com/505Eclypsia/template/internal/repository/trip"
@@ -92,4 +93,35 @@ func TestRepository_PositionsAndLastPositionAt(t *testing.T) {
 	require.Len(t, positions, 2)
 	assert.True(t, tOlder.Equal(positions[0].RecordedAt))
 	assert.True(t, t1.Equal(positions[1].RecordedAt))
+}
+
+func TestRepository_PositionsRollbackWhenTripCompleted(t *testing.T) {
+	ctx := context.Background()
+	pool := integrationPool(t)
+	repo := repoTrip.NewTripRepo(pool, 3*time.Second)
+	txManager := transaction.NewTxManager(pool)
+
+	startedAt := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	tripID := insertTrip(t, pool, "completed", startedAt, nil)
+
+	err := txManager.Do(ctx, func(txCtx context.Context) error {
+		if _, err := repo.CreateTripPosition(txCtx, model.TripPosition{
+			TripID:     tripID,
+			Latitude:   59.935,
+			Longitude:  30.335,
+			RecordedAt: startedAt.Add(2 * time.Minute),
+		}); err != nil {
+			return err
+		}
+		return repo.UpdateLastPositionAt(txCtx, tripID, startedAt.Add(2*time.Minute))
+	})
+	require.ErrorIs(t, err, domain.ErrTripCompleted)
+
+	gotTrip, err := repo.GetTripByID(ctx, tripID)
+	require.NoError(t, err)
+	assert.Nil(t, gotTrip.LastPositionAt)
+
+	positions, err := repo.GetTripPositions(ctx, tripID)
+	require.NoError(t, err)
+	assert.Empty(t, positions)
 }

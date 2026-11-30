@@ -80,6 +80,14 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		return nil, fmt.Errorf("positions worker setup: %w", err)
 	}
 
+	gaugeReg, err := telemetry.Metrics.RegisterPositionGauges(positionsWorker.QueueSize, positionsWorker.ActiveWorkers)
+	if err != nil {
+		pushClient.Close()
+		pool.Close()
+		_ = teleShutdown(ctx)
+		return nil, fmt.Errorf("register position gauges: %w", err)
+	}
+
 	createUC := tripCreateUC.New(repo, txManager, telemetry.Metrics)
 	getUC := tripGetUC.New(repo)
 	finishUC := tripFinishUC.New(repo, txManager, telemetry.Metrics)
@@ -113,6 +121,45 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 	}
 
 	shutdownAll := func(sCtx context.Context) error {
+		return shutdownComponents(sCtx, httpServer, positionsWorker, pushClient, pool, func(tCtx context.Context) error {
+			if gaugeReg != nil {
+				defer func() {
+					_ = gaugeReg.Unregister()
+				}()
+			}
+			return teleShutdown(tCtx)
+		})
+	}
+
+	return &Container{
+		Server:          httpServer,
+		Shutdown:        shutdownAll,
+		Logger:          logger,
+		PositionsWorker: positionsWorker,
+	}, nil
+}
+
+type serverShutdowner interface {
+	Shutdown(context.Context) error
+}
+
+type workerStopper interface {
+	Stop(context.Context) error
+}
+
+type closer interface {
+	Close()
+}
+
+func shutdownComponents(
+	sCtx context.Context,
+	httpServer serverShutdowner,
+	positionsWorker workerStopper,
+	pushClient, pool closer,
+	teleShutdown func(context.Context) error,
+) error {
+	done := make(chan error, 1)
+	go func() {
 		var errs []error
 
 		if err := httpServer.Shutdown(sCtx); err != nil {
@@ -122,17 +169,18 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 			errs = append(errs, fmt.Errorf("positions worker: %w", err))
 		}
 		pushClient.Close()
-		pool.Close()
 		if err := teleShutdown(sCtx); err != nil {
 			errs = append(errs, fmt.Errorf("telemetry: %w", err))
 		}
-		return errors.Join(errs...)
-	}
+		pool.Close()
 
-	return &Container{
-		Server:          httpServer,
-		Shutdown:        shutdownAll,
-		Logger:          logger,
-		PositionsWorker: positionsWorker,
-	}, nil
+		done <- errors.Join(errs...)
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-sCtx.Done():
+		return fmt.Errorf("shutdown timed out: %w", sCtx.Err())
+	}
 }

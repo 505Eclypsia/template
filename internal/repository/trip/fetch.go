@@ -72,7 +72,6 @@ func (t *TripRepo) GetTripPositions(ctx context.Context, tripID uuid.UUID) ([]mo
 		Where(sq.Eq{"trip_id": tripID}).
 		OrderBy("recorded_at ASC", "id ASC").
 		ToSql()
-
 	if err != nil {
 		return nil, fmt.Errorf("query making: %w", err)
 	}

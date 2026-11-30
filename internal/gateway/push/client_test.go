@@ -52,6 +52,7 @@ func TestClient_RequestPosition_StatusErrors(t *testing.T) {
 		wantClient bool
 		wantServer bool
 	}{
+		{name: "200 unexpected status", status: http.StatusOK},
 		{name: "4xx client error", status: http.StatusBadRequest, wantClient: true},
 		{name: "5xx server error", status: http.StatusServiceUnavailable, wantServer: true},
 	}

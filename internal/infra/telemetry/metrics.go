@@ -10,16 +10,16 @@ import (
 )
 
 type BusinessMetrics struct {
+	meter metric.Meter
+
 	tripsCreated   metric.Int64Counter
 	tripsCompleted metric.Int64Counter
 
 	// ЛР3
-	positionsSaved        metric.Int64Counter
-	staleChecks           metric.Int64Counter
-	positionRequests      metric.Int64Counter
-	positionQueueSize     metric.Int64UpDownCounter
-	positionWorkersActive metric.Int64UpDownCounter
-	positionReqDuration   metric.Float64Histogram
+	positionsSaved      metric.Int64Counter
+	staleChecks         metric.Int64Counter
+	positionRequests    metric.Int64Counter
+	positionReqDuration metric.Float64Histogram
 }
 
 var Metrics *BusinessMetrics
@@ -56,21 +56,7 @@ func InitBusinessMetrics() error {
 	}
 
 	requests, err := meter.Int64Counter("tripgo.position_requests",
-		metric.WithDescription("Results of position requests to Push Service (success, error, cancelled)"),
-	)
-	if err != nil {
-		return err
-	}
-
-	queueSize, err := meter.Int64UpDownCounter("tripgo.position_requests.queue.size",
-		metric.WithDescription("Current number of trips waiting in the position request queue"),
-	)
-	if err != nil {
-		return err
-	}
-
-	workersActive, err := meter.Int64UpDownCounter("tripgo.position_requests.workers.active",
-		metric.WithDescription("Current number of workers busy with a position request"),
+		metric.WithDescription("Results of position requests to Push Service (success, error, dropped)"),
 	)
 	if err != nil {
 		return err
@@ -85,14 +71,13 @@ func InitBusinessMetrics() error {
 	}
 
 	Metrics = &BusinessMetrics{
-		tripsCreated:          created,
-		tripsCompleted:        completed,
-		positionsSaved:        saved,
-		staleChecks:           staleChecks,
-		positionRequests:      requests,
-		positionQueueSize:     queueSize,
-		positionWorkersActive: workersActive,
-		positionReqDuration:   duration,
+		meter:               meter,
+		tripsCreated:        created,
+		tripsCompleted:      completed,
+		positionsSaved:      saved,
+		staleChecks:         staleChecks,
+		positionRequests:    requests,
+		positionReqDuration: duration,
 	}
 	return nil
 }
@@ -133,14 +118,41 @@ func (m *BusinessMetrics) RecordPositionRequestDuration(ctx context.Context, d t
 	}
 }
 
-func (m *BusinessMetrics) AddQueueSize(ctx context.Context, delta int64) {
-	if m != nil && m.positionQueueSize != nil {
-		m.positionQueueSize.Add(ctx, delta)
+func (m *BusinessMetrics) RegisterPositionGauges(
+	queueLen func() int,
+	activeWorkers func() int64,
+) (metric.Registration, error) {
+	if m == nil || m.meter == nil {
+		return nil, nil
 	}
-}
 
-func (m *BusinessMetrics) AddActiveWorkers(ctx context.Context, delta int64) {
-	if m != nil && m.positionWorkersActive != nil {
-		m.positionWorkersActive.Add(ctx, delta)
+	queueGauge, err := m.meter.Int64ObservableGauge(
+		"tripgo.position_requests.queue.size",
+		metric.WithDescription("Current number of trips waiting in the position request queue"),
+	)
+	if err != nil {
+		return nil, err
 	}
+
+	workersGauge, err := m.meter.Int64ObservableGauge(
+		"tripgo.position_requests.workers.active",
+		metric.WithDescription("Current number of workers busy with a position request"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return m.meter.RegisterCallback(
+		func(_ context.Context, o metric.Observer) error {
+			if queueLen != nil {
+				o.ObserveInt64(queueGauge, int64(queueLen()))
+			}
+			if activeWorkers != nil {
+				o.ObserveInt64(workersGauge, activeWorkers())
+			}
+			return nil
+		},
+		queueGauge,
+		workersGauge,
+	)
 }

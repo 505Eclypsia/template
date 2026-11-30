@@ -143,20 +143,19 @@ func (t *TripRepo) CreateTripPosition(ctx context.Context, tripPosition model.Tr
 
 func (t *TripRepo) UpdateLastPositionAt(ctx context.Context, tripId uuid.UUID, lastPositionAt time.Time) error {
 	query, args, err := psql.Update("trips").
-		Set("last_position_at", lastPositionAt).
-		Where(sq.Eq{"id": tripId}).
-		Where(sq.Or{
-			sq.Eq{"last_position_at": nil},
-			sq.Lt{"last_position_at": lastPositionAt},
-		}).
+		Set("last_position_at", sq.Expr("GREATEST(last_position_at, ?)", lastPositionAt)).
+		Where(sq.Eq{"id": tripId, "status": "active"}).
 		ToSql()
 	if err != nil {
 		return fmt.Errorf("query making: %w", err)
 	}
 
-	_, err = t.exec(ctx, query, args...)
+	tag, err := t.exec(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("database update: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrTripCompleted
 	}
 
 	return nil

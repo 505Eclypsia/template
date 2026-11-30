@@ -129,7 +129,7 @@ func (c *Client) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID
 
 	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusAccepted {
 		return &StatusError{StatusCode: resp.StatusCode}
 	}
 	return nil
