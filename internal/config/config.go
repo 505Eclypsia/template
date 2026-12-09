@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
 	HTTPAddr                string
+	GRPCAddr                string
 	LogLevel                string
 	ShutdownTimeout         time.Duration
 	DatabaseURL             string
@@ -23,8 +25,15 @@ type Config struct {
 	PositionStaleAfter    time.Duration
 	PositionWorkers       int32
 	PositionQueueSize     int32
-	PushHTTPURL           string
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+
+	BrokerBrokers        []string
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
+	BrokerPublishTimeout time.Duration
 }
 
 type envReader struct {
@@ -36,6 +45,7 @@ func Load() (*Config, error) {
 
 	cfg := Config{
 		HTTPAddr:                r.string("HTTP_ADDR"),
+		GRPCAddr:                r.stringDefault("GRPC_ADDR", ":9091"),
 		LogLevel:                r.string("LOG_LEVEL"),
 		ShutdownTimeout:         r.time("SHUTDOWN_TIMEOUT"),
 		DatabaseURL:             r.string("DATABASE_URL"),
@@ -49,8 +59,15 @@ func Load() (*Config, error) {
 		PositionStaleAfter:    r.timeDefault("POSITION_STALE_AFTER", 60*time.Second),
 		PositionWorkers:       r.int32Default("POSITION_WORKERS", 4),
 		PositionQueueSize:     r.int32Default("POSITION_QUEUE_SIZE", 100),
-		PushHTTPURL:           r.string("PUSH_HTTP_URL"),
+		PushGRPCAddr:          r.string("PUSH_GRPC_ADDR"),
 		PushRequestTimeout:    r.timeDefault("PUSH_REQUEST_TIMEOUT", time.Second),
+
+		BrokerBrokers:        r.splitBrokers(r.stringDefault("BROKER_BROKERS", "localhost:19092")),
+		TripEventsTopic:      r.stringDefault("TRIP_EVENTS_TOPIC", "trip.events.v1"),
+		TripCommandsTopic:    r.stringDefault("TRIP_COMMANDS_TOPIC", "trip.commands.v1"),
+		TripCommandsDLQTopic: r.stringDefault("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq"),
+		ConsumerGroup:        r.stringDefault("CONSUMER_GROUP", "trip-service"),
+		BrokerPublishTimeout: r.timeDefault("BROKER_PUBLISH_TIMEOUT", 3*time.Second),
 	}
 
 	if len(r.errs) > 0 {
@@ -91,6 +108,13 @@ func (r *envReader) int32(target string) int32 {
 	return int32(num)
 }
 
+func (r *envReader) stringDefault(target, def string) string {
+	if os.Getenv(target) == "" {
+		return def
+	}
+	return r.string(target)
+}
+
 func (r *envReader) int32Default(target string, def int32) int32 {
 	if os.Getenv(target) == "" {
 		return def
@@ -118,4 +142,20 @@ func (r *envReader) time(target string) time.Duration {
 		return 0
 	}
 	return dur
+}
+
+func (r *envReader) splitBrokers(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		r.errs = append(r.errs, errors.New("invalid BROKER_BROKERS: must contain at least one broker"))
+		return nil
+	}
+	return out
 }
