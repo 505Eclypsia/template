@@ -114,6 +114,35 @@ func (mr *MocktripRepositoryMockRecorder) GetTripByID(ctx, id any) *gomock.Call 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTripByID", reflect.TypeOf((*MocktripRepository)(nil).GetTripByID), ctx, id)
 }
 
+// HasProcessedCommand mocks base method.
+func (m *MocktripRepository) HasProcessedCommand(ctx context.Context, commandID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasProcessedCommand", ctx, commandID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// HasProcessedCommand indicates an expected call of HasProcessedCommand.
+func (mr *MocktripRepositoryMockRecorder) HasProcessedCommand(ctx, commandID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasProcessedCommand", reflect.TypeOf((*MocktripRepository)(nil).HasProcessedCommand), ctx, commandID)
+}
+
+// LockCommand mocks base method.
+func (m *MocktripRepository) LockCommand(ctx context.Context, commandID uuid.UUID) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LockCommand", ctx, commandID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LockCommand indicates an expected call of LockCommand.
+func (mr *MocktripRepositoryMockRecorder) LockCommand(ctx, commandID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockCommand", reflect.TypeOf((*MocktripRepository)(nil).LockCommand), ctx, commandID)
+}
+
 // LockIdempotencyKey mocks base method.
 func (m *MocktripRepository) LockIdempotencyKey(ctx context.Context, id uuid.UUID) error {
 	m.ctrl.T.Helper()
@@ -126,6 +155,21 @@ func (m *MocktripRepository) LockIdempotencyKey(ctx context.Context, id uuid.UUI
 func (mr *MocktripRepositoryMockRecorder) LockIdempotencyKey(ctx, id any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockIdempotencyKey", reflect.TypeOf((*MocktripRepository)(nil).LockIdempotencyKey), ctx, id)
+}
+
+// TryMarkCommandProcessed mocks base method.
+func (m *MocktripRepository) TryMarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TryMarkCommandProcessed", ctx, commandID, tripID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// TryMarkCommandProcessed indicates an expected call of TryMarkCommandProcessed.
+func (mr *MocktripRepositoryMockRecorder) TryMarkCommandProcessed(ctx, commandID, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TryMarkCommandProcessed", reflect.TypeOf((*MocktripRepository)(nil).TryMarkCommandProcessed), ctx, commandID, tripID)
 }
 
 // MocktxManager is a mock of txManager interface.

@@ -189,3 +189,167 @@ func TestUseCase_Create_IdempotencyKey(t *testing.T) {
 		t.Fatalf("expected no trip on conflict")
 	}
 }
+
+func TestUseCase_CreateFromCommand_Success(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRepo := NewMocktripRepository(ctrl)
+	mockTx := NewMocktxManager(ctrl)
+	mockMetrics := NewMockmetrics(ctrl)
+	uc := create.New(mockRepo, mockTx, mockMetrics)
+
+	cmdID := uuid.New()
+	trip := &model.Trip{
+		UserID:         uuid.New(),
+		DriverID:       uuid.New(),
+		StartLatitude:  59.93,
+		StartLongitude: 30.31,
+		EndLatitude:    59.92,
+		EndLongitude:   30.36,
+		Price:          1450,
+	}
+
+	mockTx.EXPECT().
+		Do(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		})
+	mockRepo.EXPECT().LockCommand(gomock.Any(), cmdID).Return(nil)
+	mockRepo.EXPECT().HasProcessedCommand(gomock.Any(), cmdID).Return(false, nil)
+	mockRepo.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+	mockRepo.EXPECT().AddTripStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+	mockRepo.EXPECT().TryMarkCommandProcessed(gomock.Any(), cmdID, gomock.Any()).Return(false, nil)
+	mockMetrics.EXPECT().IncTripsCreated(gomock.Any())
+
+	res, created, err := uc.CreateFromCommand(context.Background(), cmdID, trip)
+	if err != nil {
+		t.Fatalf("create from command failed: %v", err)
+	}
+	if !created || res == nil || res.ID == uuid.Nil {
+		t.Fatalf("expected created trip, got created=%v res=%v", created, res)
+	}
+}
+
+func TestUseCase_CreateFromCommand_Duplicate(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRepo := NewMocktripRepository(ctrl)
+	mockTx := NewMocktxManager(ctrl)
+	mockMetrics := NewMockmetrics(ctrl)
+	uc := create.New(mockRepo, mockTx, mockMetrics)
+
+	cmdID := uuid.New()
+	trip := &model.Trip{
+		UserID:         uuid.New(),
+		DriverID:       uuid.New(),
+		StartLatitude:  59.93,
+		StartLongitude: 30.31,
+		EndLatitude:    59.92,
+		EndLongitude:   30.36,
+		Price:          1450,
+	}
+
+	mockTx.EXPECT().
+		Do(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		})
+	mockRepo.EXPECT().LockCommand(gomock.Any(), cmdID).Return(nil)
+	mockRepo.EXPECT().HasProcessedCommand(gomock.Any(), cmdID).Return(true, nil)
+
+	res, created, err := uc.CreateFromCommand(context.Background(), cmdID, trip)
+	if err != nil {
+		t.Fatalf("duplicate command check failed: %v", err)
+	}
+	if created || res != nil {
+		t.Fatalf("expected duplicate without error, got created=%v res=%v", created, res)
+	}
+}
+
+func TestUseCase_CreateFromCommand_TryMarkDuplicateRollsBack(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRepo := NewMocktripRepository(ctrl)
+	mockTx := NewMocktxManager(ctrl)
+	mockMetrics := NewMockmetrics(ctrl)
+	uc := create.New(mockRepo, mockTx, mockMetrics)
+
+	cmdID := uuid.New()
+	trip := &model.Trip{
+		UserID:         uuid.New(),
+		DriverID:       uuid.New(),
+		StartLatitude:  59.93,
+		StartLongitude: 30.31,
+		EndLatitude:    59.92,
+		EndLongitude:   30.36,
+		Price:          1450,
+	}
+
+	mockTx.EXPECT().
+		Do(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		})
+	mockRepo.EXPECT().LockCommand(gomock.Any(), cmdID).Return(nil)
+	mockRepo.EXPECT().HasProcessedCommand(gomock.Any(), cmdID).Return(false, nil)
+	mockRepo.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+	mockRepo.EXPECT().AddTripStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+	mockRepo.EXPECT().TryMarkCommandProcessed(gomock.Any(), cmdID, gomock.Any()).Return(true, nil)
+
+	res, created, err := uc.CreateFromCommand(context.Background(), cmdID, trip)
+	if err != nil {
+		t.Fatalf("try mark rollback check failed: %v", err)
+	}
+	if created || res != nil {
+		t.Fatalf("expected duplicate result, got created=%v res=%v", created, res)
+	}
+}
+
+func TestUseCase_CreateFromCommand_ValidationAndDriverBusy(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRepo := NewMocktripRepository(ctrl)
+	mockTx := NewMocktxManager(ctrl)
+	mockMetrics := NewMockmetrics(ctrl)
+	uc := create.New(mockRepo, mockTx, mockMetrics)
+
+	_, _, err := uc.CreateFromCommand(context.Background(), uuid.Nil, &model.Trip{})
+	var valErr *domain.ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for nil commandID, got %v", err)
+	}
+
+	_, _, err = uc.CreateFromCommand(context.Background(), uuid.New(), nil)
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for nil trip, got %v", err)
+	}
+
+	cmdID := uuid.New()
+	trip := &model.Trip{
+		UserID:         uuid.New(),
+		DriverID:       uuid.New(),
+		StartLatitude:  59.93,
+		StartLongitude: 30.31,
+		EndLatitude:    59.92,
+		EndLongitude:   30.36,
+		Price:          1450,
+	}
+
+	mockTx.EXPECT().
+		Do(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		})
+	mockRepo.EXPECT().LockCommand(gomock.Any(), cmdID).Return(nil)
+	mockRepo.EXPECT().HasProcessedCommand(gomock.Any(), cmdID).Return(false, nil)
+	mockRepo.EXPECT().Create(gomock.Any(), gomock.Any()).Return(domain.ErrDriverBusy)
+
+	_, _, err = uc.CreateFromCommand(context.Background(), cmdID, trip)
+	if !errors.Is(err, domain.ErrDriverBusy) {
+		t.Fatalf("expected ErrDriverBusy, got %v", err)
+	}
+}
