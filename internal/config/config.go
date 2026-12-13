@@ -23,6 +23,7 @@ type Config struct {
 	PositionStaleAfter    time.Duration
 	PositionWorkers       int32
 	PositionQueueSize     int32
+	PositionScanBatchSize int32
 	PushHTTPURL           string
 	PushRequestTimeout    time.Duration
 }
@@ -49,6 +50,7 @@ func Load() (*Config, error) {
 		PositionStaleAfter:    r.timeDefault("POSITION_STALE_AFTER", 60*time.Second),
 		PositionWorkers:       r.int32Default("POSITION_WORKERS", 4),
 		PositionQueueSize:     r.int32Default("POSITION_QUEUE_SIZE", 100),
+		PositionScanBatchSize: r.int32Default("POSITION_SCAN_BATCH_SIZE", 100),
 		PushHTTPURL:           r.string("PUSH_HTTP_URL"),
 		PushRequestTimeout:    r.timeDefault("PUSH_REQUEST_TIMEOUT", time.Second),
 	}

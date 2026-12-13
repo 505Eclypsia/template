@@ -54,3 +54,8 @@ type StaleTrip struct {
 	DriverID       uuid.UUID
 	LastActivityAt time.Time
 }
+
+type StaleTripCursor struct {
+	LastActivityAt time.Time
+	TripID         uuid.UUID
+}

@@ -62,3 +62,39 @@ func TestRegisterPositionGauges(t *testing.T) {
 	assert.Equal(t, int64(7), values["tripgo.position_requests.queue.size"])
 	assert.Equal(t, int64(3), values["tripgo.position_requests.workers.active"])
 }
+
+func TestRecordStaleScanRowsRead(t *testing.T) {
+	prevProvider := otel.GetMeterProvider()
+	prevMetrics := telemetry.Metrics
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prevProvider)
+		telemetry.Metrics = prevMetrics
+	})
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(mp)
+
+	require.NoError(t, telemetry.InitBusinessMetrics())
+
+	telemetry.Metrics.RecordStaleScanRowsRead(context.Background(), 250)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+
+	var found bool
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "tripgo.stale_checks.rows_read" {
+				continue
+			}
+			hist, ok := m.Data.(metricdata.Histogram[int64])
+			require.True(t, ok)
+			require.Len(t, hist.DataPoints, 1)
+			assert.Equal(t, uint64(1), hist.DataPoints[0].Count)
+			assert.Equal(t, int64(250), hist.DataPoints[0].Sum)
+			found = true
+		}
+	}
+	assert.True(t, found)
+}

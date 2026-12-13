@@ -30,7 +30,12 @@ const (
 )
 
 type tripRepository interface {
-	ListStaleTrips(ctx context.Context, staleAfter time.Duration) ([]model.StaleTrip, error)
+	ListStaleTripsBatch(
+		ctx context.Context,
+		staleAfter time.Duration,
+		cursor *model.StaleTripCursor,
+		limit int,
+	) ([]model.StaleTrip, error)
 }
 
 type pusher interface {
@@ -41,6 +46,7 @@ type metrics interface {
 	IncStaleCheck(ctx context.Context, result string)
 	IncPositionRequest(ctx context.Context, result string)
 	RecordPositionRequestDuration(ctx context.Context, d time.Duration, result string)
+	RecordStaleScanRowsRead(ctx context.Context, rows int)
 }
 
 type Ticker interface {
@@ -59,6 +65,7 @@ type Config struct {
 	StaleAfter     time.Duration // POSITION_STALE_AFTER
 	Workers        int           // POSITION_WORKERS
 	QueueSize      int           // POSITION_QUEUE_SIZE
+	ScanBatchSize  int           // POSITION_SCAN_BATCH_SIZE
 	RequestTimeout time.Duration // PUSH_REQUEST_TIMEOUT
 }
 
@@ -70,6 +77,8 @@ func (c Config) validate() error {
 		return errors.New("workers must be at least 1")
 	case c.QueueSize < 1:
 		return errors.New("queue size must be at least 1")
+	case c.ScanBatchSize < 1:
+		return errors.New("scan batch size must be at least 1")
 	case c.RequestTimeout <= 0:
 		return errors.New("request timeout must be positive")
 	}
@@ -154,6 +163,7 @@ func (w *Worker) Start(ctx context.Context) {
 	w.logger.Info("positions worker started",
 		"workers", w.cfg.Workers,
 		"queue_size", w.cfg.QueueSize,
+		"scan_batch_size", w.cfg.ScanBatchSize,
 		"stale_after", w.cfg.StaleAfter,
 	)
 }
@@ -222,30 +232,59 @@ func (w *Worker) scan(ctx context.Context) {
 	ctx, span := w.tracer.Start(ctx, "positions.scan")
 	defer span.End()
 
-	trips, err := w.repo.ListStaleTrips(ctx, w.cfg.StaleAfter)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		if ctx.Err() == nil {
-			w.logger.Error("list stale trips", "error", err)
-		}
-		return
-	}
-
 	link := trace.LinkFromContext(ctx)
-	for _, trip := range trips {
+	var cursor *model.StaleTripCursor
+	totalRowsRead := 0
+
+	for {
 		if ctx.Err() != nil {
 			return
 		}
-		w.enqueue(ctx, trip, link)
+
+		trips, err := w.repo.ListStaleTripsBatch(ctx, w.cfg.StaleAfter, cursor, w.cfg.ScanBatchSize)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			if ctx.Err() == nil {
+				w.logger.Error("list stale trips", "error", err)
+			}
+			return
+		}
+
+		totalRowsRead += len(trips)
+		if len(trips) == 0 {
+			break
+		}
+
+		hasDropped := false
+		for _, trip := range trips {
+			if ctx.Err() != nil {
+				return
+			}
+			if !w.enqueue(ctx, trip, link) {
+				hasDropped = true
+			}
+		}
+
+		if hasDropped || len(trips) < w.cfg.ScanBatchSize {
+			break
+		}
+
+		last := trips[len(trips)-1]
+		cursor = &model.StaleTripCursor{
+			LastActivityAt: last.LastActivityAt,
+			TripID:         last.TripID,
+		}
 	}
+
+	w.metrics.RecordStaleScanRowsRead(ctx, totalRowsRead)
 }
 
-func (w *Worker) enqueue(ctx context.Context, trip model.StaleTrip, link trace.Link) {
+func (w *Worker) enqueue(ctx context.Context, trip model.StaleTrip, link trace.Link) bool {
 	gen, ok := w.markPending(trip.TripID)
 	if !ok {
 		w.metrics.IncStaleCheck(ctx, CheckDuplicate)
-		return
+		return true
 	}
 
 	t := task{tripID: trip.TripID, driverID: trip.DriverID, gen: gen, link: link}
@@ -253,12 +292,14 @@ func (w *Worker) enqueue(ctx context.Context, trip model.StaleTrip, link trace.L
 	select {
 	case w.queue <- t:
 		w.metrics.IncStaleCheck(ctx, CheckQueued)
+		return true
 	default:
 		w.release(trip.TripID, gen)
 		w.metrics.IncStaleCheck(ctx, CheckDropped)
 		w.metrics.IncPositionRequest(ctx, RequestDropped)
 		w.logger.Warn("position queue is full, trip dropped",
 			"trip_id", trip.TripID, "queue_size", w.cfg.QueueSize)
+		return false
 	}
 }
 
