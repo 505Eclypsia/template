@@ -65,6 +65,7 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 			StaleAfter:     cfg.PositionStaleAfter,
 			Workers:        int(cfg.PositionWorkers),
 			QueueSize:      int(cfg.PositionQueueSize),
+			ScanBatchSize:  int(cfg.PositionScanBatchSize),
 			RequestTimeout: cfg.PushRequestTimeout,
 		},
 		repo,

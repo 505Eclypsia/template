@@ -43,19 +43,32 @@ func (m *MocktripRepository) EXPECT() *MocktripRepositoryMockRecorder {
 	return m.recorder
 }
 
-// ListStaleTrips mocks base method.
-func (m *MocktripRepository) ListStaleTrips(ctx context.Context, staleAfter time.Duration) ([]model.StaleTrip, error) {
+// ListStaleTripsBatch mocks base method.
+func (m *MocktripRepository) ListStaleTripsBatch(
+	ctx context.Context,
+	staleAfter time.Duration,
+	cursor *model.StaleTripCursor,
+	limit int,
+) ([]model.StaleTrip, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ListStaleTrips", ctx, staleAfter)
+	ret := m.ctrl.Call(m, "ListStaleTripsBatch", ctx, staleAfter, cursor, limit)
 	ret0, _ := ret[0].([]model.StaleTrip)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// ListStaleTrips indicates an expected call of ListStaleTrips.
-func (mr *MocktripRepositoryMockRecorder) ListStaleTrips(ctx, staleAfter any) *gomock.Call {
+// ListStaleTripsBatch indicates an expected call of ListStaleTripsBatch.
+func (mr *MocktripRepositoryMockRecorder) ListStaleTripsBatch(ctx, staleAfter, cursor, limit any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListStaleTrips", reflect.TypeOf((*MocktripRepository)(nil).ListStaleTrips), ctx, staleAfter)
+	return mr.mock.ctrl.RecordCallWithMethodType(
+		mr.mock,
+		"ListStaleTripsBatch",
+		reflect.TypeOf((*MocktripRepository)(nil).ListStaleTripsBatch),
+		ctx,
+		staleAfter,
+		cursor,
+		limit,
+	)
 }
 
 // Mockpusher is a mock of pusher interface.
@@ -154,6 +167,24 @@ func (m *Mockmetrics) RecordPositionRequestDuration(ctx context.Context, d time.
 func (mr *MockmetricsMockRecorder) RecordPositionRequestDuration(ctx, d, result any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecordPositionRequestDuration", reflect.TypeOf((*Mockmetrics)(nil).RecordPositionRequestDuration), ctx, d, result)
+}
+
+// RecordStaleScanRowsRead mocks base method.
+func (m *Mockmetrics) RecordStaleScanRowsRead(ctx context.Context, rows int) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RecordStaleScanRowsRead", ctx, rows)
+}
+
+// RecordStaleScanRowsRead indicates an expected call of RecordStaleScanRowsRead.
+func (mr *MockmetricsMockRecorder) RecordStaleScanRowsRead(ctx, rows any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(
+		mr.mock,
+		"RecordStaleScanRowsRead",
+		reflect.TypeOf((*Mockmetrics)(nil).RecordStaleScanRowsRead),
+		ctx,
+		rows,
+	)
 }
 
 // MockTicker is a mock of Ticker interface.

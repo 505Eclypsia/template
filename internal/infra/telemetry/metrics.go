@@ -18,6 +18,7 @@ type BusinessMetrics struct {
 	// ЛР3
 	positionsSaved      metric.Int64Counter
 	staleChecks         metric.Int64Counter
+	staleScanRowsRead   metric.Int64Histogram
 	positionRequests    metric.Int64Counter
 	positionReqDuration metric.Float64Histogram
 }
@@ -55,6 +56,13 @@ func InitBusinessMetrics() error {
 		return err
 	}
 
+	staleScanRowsRead, err := meter.Int64Histogram("tripgo.stale_checks.rows_read",
+		metric.WithDescription("Number of stale trip rows read per scan tick"),
+	)
+	if err != nil {
+		return err
+	}
+
 	requests, err := meter.Int64Counter("tripgo.position_requests",
 		metric.WithDescription("Results of position requests to Push Service (success, error, dropped)"),
 	)
@@ -76,6 +84,7 @@ func InitBusinessMetrics() error {
 		tripsCompleted:      completed,
 		positionsSaved:      saved,
 		staleChecks:         staleChecks,
+		staleScanRowsRead:   staleScanRowsRead,
 		positionRequests:    requests,
 		positionReqDuration: duration,
 	}
@@ -103,6 +112,12 @@ func (m *BusinessMetrics) IncPositionsSaved(ctx context.Context) {
 func (m *BusinessMetrics) IncStaleCheck(ctx context.Context, result string) {
 	if m != nil && m.staleChecks != nil {
 		m.staleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
+	}
+}
+
+func (m *BusinessMetrics) RecordStaleScanRowsRead(ctx context.Context, rows int) {
+	if m != nil && m.staleScanRowsRead != nil {
+		m.staleScanRowsRead.Record(ctx, int64(rows))
 	}
 }
 

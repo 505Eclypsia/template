@@ -34,6 +34,7 @@ type fakeMetrics struct {
 	mu       sync.Mutex
 	checks   map[string]int
 	requests map[string]int
+	rowsRead []int
 }
 
 func newFakeMetrics() *fakeMetrics {
@@ -54,6 +55,12 @@ func (m *fakeMetrics) IncPositionRequest(_ context.Context, result string) {
 
 func (m *fakeMetrics) RecordPositionRequestDuration(context.Context, time.Duration, string) {}
 
+func (m *fakeMetrics) RecordStaleScanRowsRead(_ context.Context, rows int) {
+	m.mu.Lock()
+	m.rowsRead = append(m.rowsRead, rows)
+	m.mu.Unlock()
+}
+
 func (m *fakeMetrics) check(result string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -66,10 +73,23 @@ func (m *fakeMetrics) request(result string) int {
 	return m.requests[result]
 }
 
+func (m *fakeMetrics) scannedRowsRead() []int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]int, len(m.rowsRead))
+	copy(out, m.rowsRead)
+	return out
+}
+
 func staleTrips(n int) []model.StaleTrip {
+	base := time.Now().Add(-10 * time.Minute).UTC()
 	trips := make([]model.StaleTrip, n)
 	for i := range trips {
-		trips[i] = model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
+		trips[i] = model.StaleTrip{
+			TripID:         uuid.New(),
+			DriverID:       uuid.New(),
+			LastActivityAt: base.Add(time.Duration(i) * time.Second),
+		}
 	}
 	return trips
 }
@@ -89,7 +109,13 @@ func newWorker(
 }
 
 func defaultCfg() Config {
-	return Config{StaleAfter: time.Minute, Workers: 2, QueueSize: 10, RequestTimeout: time.Second}
+	return Config{
+		StaleAfter:     time.Minute,
+		Workers:        2,
+		QueueSize:      10,
+		ScanBatchSize:  100,
+		RequestTimeout: time.Second,
+	}
 }
 
 func stopWithTimeout(t *testing.T, w *Worker) {
@@ -105,7 +131,7 @@ func TestScan_AlreadyQueuedTripIsNotQueuedTwice(t *testing.T) {
 	cfg := defaultCfg()
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(trips, nil).Times(2)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(trips, nil).Times(2)
 	p := NewMockpusher(ctrl)
 
 	m := newFakeMetrics()
@@ -125,7 +151,7 @@ func TestProcess_CancelBetweenEnqueueAndProcessSkipsPush(t *testing.T) {
 	cfg := defaultCfg()
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(trips, nil).Times(1)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(trips, nil).Times(1)
 	p := NewMockpusher(ctrl)
 
 	m := newFakeMetrics()
@@ -145,10 +171,10 @@ func TestProcess_CancelBetweenEnqueueAndProcessSkipsPush(t *testing.T) {
 func TestProcess_CancelThenRequeueSendsOnlyOnce(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	trips := staleTrips(1)
-	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 10, RequestTimeout: time.Second}
+	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 10, ScanBatchSize: 100, RequestTimeout: time.Second}
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(trips, nil).Times(2)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(trips, nil).Times(2)
 	p := NewMockpusher(ctrl)
 	p.EXPECT().RequestPosition(gomock.Any(), trips[0].DriverID, trips[0].TripID).Return(nil).Times(1)
 
@@ -167,10 +193,10 @@ func TestProcess_CancelThenRequeueSendsOnlyOnce(t *testing.T) {
 
 func TestScan_FullQueueDropsInsteadOfBlocking(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 2, RequestTimeout: time.Second}
+	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 2, ScanBatchSize: 100, RequestTimeout: time.Second}
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(staleTrips(5), nil).Times(1)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(staleTrips(5), nil).Times(1)
 	p := NewMockpusher(ctrl)
 
 	m := newFakeMetrics()
@@ -197,10 +223,10 @@ func TestScan_FullQueueDropsInsteadOfBlocking(t *testing.T) {
 func TestScan_DroppedTripCanBeQueuedOnNextScan(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	trips := staleTrips(2)
-	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 1, RequestTimeout: time.Second}
+	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 1, ScanBatchSize: 100, RequestTimeout: time.Second}
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(trips, nil).Times(1)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(trips, nil).Times(1)
 	p := NewMockpusher(ctrl)
 	p.EXPECT().RequestPosition(gomock.Any(), trips[0].DriverID, trips[0].TripID).Return(nil).Times(1)
 
@@ -227,10 +253,16 @@ func TestPool_ProcessesTasksWithFixedNumberOfWorkers(t *testing.T) {
 	entered := make(chan struct{}, tasks)
 	release := make(chan struct{})
 
-	cfg := Config{StaleAfter: time.Minute, Workers: workers, QueueSize: tasks, RequestTimeout: 5 * time.Second}
+	cfg := Config{
+		StaleAfter:     time.Minute,
+		Workers:        workers,
+		QueueSize:      tasks,
+		ScanBatchSize:  100,
+		RequestTimeout: 5 * time.Second,
+	}
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(staleTrips(tasks), nil).Times(1)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(staleTrips(tasks), nil).Times(1)
 	p := NewMockpusher(ctrl)
 	p.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(context.Context, uuid.UUID, uuid.UUID) error {
@@ -278,8 +310,8 @@ func TestStartStop_NoGoroutineLeaks(t *testing.T) {
 	called := make(chan struct{}, 1)
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).DoAndReturn(
-		func(context.Context, time.Duration) ([]model.StaleTrip, error) {
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).DoAndReturn(
+		func(context.Context, time.Duration, *model.StaleTripCursor, int) ([]model.StaleTrip, error) {
 			select {
 			case called <- struct{}{}:
 			default:
@@ -316,10 +348,10 @@ func TestProcess_PushErrorDoesNotKillWorker(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	trips := staleTrips(2)
 	var n atomic.Int64
-	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 10, RequestTimeout: time.Second}
+	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 10, ScanBatchSize: 100, RequestTimeout: time.Second}
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(trips, nil).Times(1)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(trips, nil).Times(1)
 	p := NewMockpusher(ctrl)
 	p.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(context.Context, uuid.UUID, uuid.UUID) error {
@@ -347,7 +379,7 @@ func TestProcess_RequestHasTimeout(t *testing.T) {
 	var hasDeadline atomic.Bool
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(staleTrips(1), nil).Times(1)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(staleTrips(1), nil).Times(1)
 	p := NewMockpusher(ctrl)
 	p.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, _, _ uuid.UUID) error {
@@ -369,10 +401,10 @@ func TestProcess_RequestHasTimeout(t *testing.T) {
 func TestStop_ShutdownTimeoutCancelsInFlightRequests(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	entered := make(chan struct{})
-	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 5, RequestTimeout: time.Hour}
+	cfg := Config{StaleAfter: time.Minute, Workers: 1, QueueSize: 5, ScanBatchSize: 100, RequestTimeout: time.Hour}
 
 	repo := NewMocktripRepository(ctrl)
-	repo.EXPECT().ListStaleTrips(gomock.Any(), cfg.StaleAfter).Return(staleTrips(1), nil).Times(1)
+	repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), cfg.ScanBatchSize).Return(staleTrips(1), nil).Times(1)
 	p := NewMockpusher(ctrl)
 	p.EXPECT().RequestPosition(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, _, _ uuid.UUID) error {
@@ -400,4 +432,72 @@ func TestNew_InvalidConfig(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	_, err := New(Config{}, NewMocktripRepository(ctrl), NewMockpusher(ctrl), newFakeMetrics(), newFakeTicker(), slog.Default())
 	require.Error(t, err)
+}
+
+func TestScan_BatchReadsAllInThreeBatches(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	trips := staleTrips(250)
+	cfg := Config{
+		StaleAfter:     time.Minute,
+		Workers:        1,
+		QueueSize:      300,
+		ScanBatchSize:  100,
+		RequestTimeout: time.Second,
+	}
+
+	c1 := &model.StaleTripCursor{
+		LastActivityAt: trips[99].LastActivityAt,
+		TripID:         trips[99].TripID,
+	}
+	c2 := &model.StaleTripCursor{
+		LastActivityAt: trips[199].LastActivityAt,
+		TripID:         trips[199].TripID,
+	}
+
+	repo := NewMocktripRepository(ctrl)
+	gomock.InOrder(
+		repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), 100).Return(trips[:100], nil),
+		repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, c1, 100).Return(trips[100:200], nil),
+		repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, c2, 100).Return(trips[200:], nil),
+	)
+
+	m := newFakeMetrics()
+	w, _ := newWorker(t, cfg, repo, NewMockpusher(ctrl), m)
+
+	w.scan(context.Background())
+
+	assert.Equal(t, 250, m.check(CheckQueued))
+	assert.Equal(t, 0, m.check(CheckDropped))
+	assert.Equal(t, 250, w.QueueSize())
+	assert.Equal(t, []int{250}, m.scannedRowsRead())
+}
+
+func TestScan_BatchStopsAfterFirstDropAndResetsCursorOnNextTick(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	trips := staleTrips(250)
+	cfg := Config{
+		StaleAfter:     time.Minute,
+		Workers:        1,
+		QueueSize:      50,
+		ScanBatchSize:  100,
+		RequestTimeout: time.Second,
+	}
+
+	repo := NewMocktripRepository(ctrl)
+	gomock.InOrder(
+		repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), 100).Return(trips[:100], nil),
+		repo.EXPECT().ListStaleTripsBatch(gomock.Any(), cfg.StaleAfter, gomock.Nil(), 100).Return(trips[240:], nil),
+	)
+
+	m := newFakeMetrics()
+	w, _ := newWorker(t, cfg, repo, NewMockpusher(ctrl), m)
+
+	w.scan(context.Background())
+	assert.Equal(t, 50, m.check(CheckQueued))
+	assert.Equal(t, 50, m.check(CheckDropped))
+	assert.Equal(t, 50, w.QueueSize())
+	assert.Equal(t, []int{100}, m.scannedRowsRead())
+
+	w.scan(context.Background())
+	assert.Equal(t, []int{100, 10}, m.scannedRowsRead())
 }

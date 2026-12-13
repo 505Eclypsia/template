@@ -5,6 +5,7 @@ package trip_test
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
+	"github.com/505Eclypsia/template/internal/model"
 	repoTrip "github.com/505Eclypsia/template/internal/repository/trip"
 )
 
@@ -90,4 +92,119 @@ func TestRepository_ListStaleTrips(t *testing.T) {
 		require.False(t, got[i].LastActivityAt.Before(got[i-1].LastActivityAt),
 			"выборка должна быть отсортирована от самых давно молчащих")
 	}
+}
+
+func TestRepository_ListStaleTripsBatch_EqualTimestampsAcrossBoundary(t *testing.T) {
+	ctx := context.Background()
+	pool := integrationPool(t)
+	repo := repoTrip.NewTripRepo(pool, 3*time.Second)
+
+	sameActivity := time.Now().Add(-15 * time.Minute).UTC().Truncate(time.Microsecond)
+	startedAt := sameActivity.Add(-time.Hour)
+
+	expected := make(map[uuid.UUID]struct{}, 5)
+	for i := 0; i < 5; i++ {
+		id := insertTrip(t, pool, "active", startedAt, &sameActivity)
+		expected[id] = struct{}{}
+	}
+	completed := insertTrip(t, pool, "completed", startedAt, &sameActivity)
+	freshAt := time.Now().Add(-5 * time.Second).UTC().Truncate(time.Microsecond)
+	fresh := insertTrip(t, pool, "active", startedAt, &freshAt)
+
+	_, err := repo.ListStaleTripsBatch(ctx, time.Minute, nil, 0)
+	require.Error(t, err)
+
+	const batchSize = 2
+	seen := make(map[uuid.UUID]int)
+	var all []model.StaleTrip
+	var cursor *model.StaleTripCursor
+	batches := 0
+
+	for {
+		batch, err := repo.ListStaleTripsBatch(ctx, time.Minute, cursor, batchSize)
+		require.NoError(t, err)
+		batches++
+		require.LessOrEqual(t, len(batch), batchSize)
+
+		for _, item := range batch {
+			seen[item.TripID]++
+			all = append(all, item)
+		}
+
+		if len(batch) < batchSize {
+			break
+		}
+		last := batch[len(batch)-1]
+		cursor = &model.StaleTripCursor{
+			LastActivityAt: last.LastActivityAt,
+			TripID:         last.TripID,
+		}
+	}
+
+	require.GreaterOrEqual(t, batches, 3)
+	for id := range expected {
+		require.Equal(t, 1, seen[id], "поездка %s должна быть прочитана ровно один раз", id)
+	}
+	require.Zero(t, seen[completed])
+	require.Zero(t, seen[fresh])
+
+	for i := 1; i < len(all); i++ {
+		prev, cur := all[i-1], all[i]
+		if prev.LastActivityAt.Equal(cur.LastActivityAt) {
+			require.Less(t, prev.TripID.String(), cur.TripID.String(),
+				"при одинаковом времени порядок между батчами должен идти по id")
+			continue
+		}
+		require.True(t, prev.LastActivityAt.Before(cur.LastActivityAt))
+	}
+}
+
+func TestRepository_ListStaleTripsBatch_ContinuationUsesIndexScan(t *testing.T) {
+	ctx := context.Background()
+	pool := integrationPool(t)
+
+	ts := time.Now().Add(-30 * time.Minute).UTC().Truncate(time.Microsecond)
+	testUserID := uuid.New()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM trips WHERE user_id = $1`, testUserID)
+	})
+
+	_, err := pool.Exec(ctx, `
+		INSERT INTO trips (id, user_id, driver_id, start_latitude, start_longitude,
+		                   end_latitude, end_longitude, price, status, started_at, last_position_at)
+		SELECT gen_random_uuid(), $1, gen_random_uuid(), 59.93, 30.31, 59.92, 30.36, 100, 'active',
+		       $2, $3::timestamptz + (gs * interval '1 millisecond')
+		FROM generate_series(1, 3000) AS gs`,
+		testUserID, ts.Add(-time.Hour), ts)
+	require.NoError(t, err)
+
+	_, err = pool.Exec(ctx, `ANALYZE trips`)
+	require.NoError(t, err)
+
+	rows, err := pool.Query(ctx, `
+		EXPLAIN (ANALYZE, FORMAT TEXT)
+		SELECT id, driver_id, COALESCE(last_position_at, started_at) AS last_activity_at
+		FROM trips
+		WHERE status = 'active'
+		  AND COALESCE(last_position_at, started_at) < now() - make_interval(secs => $1)
+		  AND (COALESCE(last_position_at, started_at), id) > ($2, $3)
+		ORDER BY COALESCE(last_position_at, started_at) ASC, id ASC
+		LIMIT $4`,
+		60.0, ts.Add(500*time.Millisecond), uuid.Nil, 100,
+	)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var lines []string
+	for rows.Next() {
+		var line string
+		require.NoError(t, rows.Scan(&line))
+		lines = append(lines, line)
+	}
+	require.NoError(t, rows.Err())
+
+	plan := strings.Join(lines, "\n")
+	t.Logf("EXPLAIN (ANALYZE) continuation query:\n%s", plan)
+	require.Contains(t, plan, "Index Scan")
+	require.Contains(t, plan, "trips_active_last_activity_idx")
 }
