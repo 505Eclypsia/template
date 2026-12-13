@@ -189,3 +189,163 @@ func TestUseCase_Create_IdempotencyKey(t *testing.T) {
 		t.Fatalf("expected no trip on conflict")
 	}
 }
+
+func TestUseCase_Create_ValidationBoundaries(t *testing.T) {
+	validTrip := func() *model.Trip {
+		return &model.Trip{
+			UserID:         uuid.New(),
+			DriverID:       uuid.New(),
+			StartLatitude:  59.93,
+			StartLongitude: 30.31,
+			EndLatitude:    59.92,
+			EndLongitude:   30.36,
+			Price:          100,
+		}
+	}
+
+	tests := []struct {
+		name      string
+		mutate    func(*model.Trip)
+		wantField string
+	}{
+		{
+			name: "zero price and min coordinate bounds are valid",
+			mutate: func(tr *model.Trip) {
+				tr.Price = 0
+				tr.StartLatitude = -90
+				tr.StartLongitude = -180
+				tr.EndLatitude = -90
+				tr.EndLongitude = -180
+			},
+		},
+		{
+			name: "max coordinate bounds are valid",
+			mutate: func(tr *model.Trip) {
+				tr.Price = 1
+				tr.StartLatitude = 90
+				tr.StartLongitude = 180
+				tr.EndLatitude = 90
+				tr.EndLongitude = 180
+			},
+		},
+		{
+			name: "empty user id",
+			mutate: func(tr *model.Trip) {
+				tr.UserID = uuid.Nil
+			},
+			wantField: "UserID",
+		},
+		{
+			name: "empty driver id",
+			mutate: func(tr *model.Trip) {
+				tr.DriverID = uuid.Nil
+			},
+			wantField: "DriverID",
+		},
+		{
+			name: "negative price",
+			mutate: func(tr *model.Trip) {
+				tr.Price = -1
+			},
+			wantField: "Price",
+		},
+		{
+			name: "start latitude below min",
+			mutate: func(tr *model.Trip) {
+				tr.StartLatitude = -90.1
+			},
+			wantField: "StartLatitude",
+		},
+		{
+			name: "start latitude above max",
+			mutate: func(tr *model.Trip) {
+				tr.StartLatitude = 90.1
+			},
+			wantField: "StartLatitude",
+		},
+		{
+			name: "start longitude below min",
+			mutate: func(tr *model.Trip) {
+				tr.StartLongitude = -180.1
+			},
+			wantField: "StartLongitude",
+		},
+		{
+			name: "start longitude above max",
+			mutate: func(tr *model.Trip) {
+				tr.StartLongitude = 180.1
+			},
+			wantField: "StartLongitude",
+		},
+		{
+			name: "end latitude below min",
+			mutate: func(tr *model.Trip) {
+				tr.EndLatitude = -90.1
+			},
+			wantField: "EndLatitude",
+		},
+		{
+			name: "end latitude above max",
+			mutate: func(tr *model.Trip) {
+				tr.EndLatitude = 90.1
+			},
+			wantField: "EndLatitude",
+		},
+		{
+			name: "end longitude below min",
+			mutate: func(tr *model.Trip) {
+				tr.EndLongitude = -180.1
+			},
+			wantField: "EndLongitude",
+		},
+		{
+			name: "end longitude above max",
+			mutate: func(tr *model.Trip) {
+				tr.EndLongitude = 180.1
+			},
+			wantField: "EndLongitude",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockRepo := NewMocktripRepository(ctrl)
+			mockTx := NewMocktxManager(ctrl)
+			mockMetrics := NewMockmetrics(ctrl)
+			uc := create.New(mockRepo, mockTx, mockMetrics)
+
+			tr := validTrip()
+			tc.mutate(tr)
+
+			if tc.wantField == "" {
+				mockTx.EXPECT().
+					Do(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+						return fn(ctx)
+					})
+				mockRepo.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+				mockRepo.EXPECT().AddTripStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+				mockMetrics.EXPECT().IncTripsCreated(gomock.Any())
+			}
+
+			res, isNew, err := uc.Create(context.Background(), tr, nil)
+			if tc.wantField == "" {
+				if err != nil || !isNew || res == nil {
+					t.Fatalf("expected valid trip creation, got res=%v isNew=%v err=%v", res, isNew, err)
+				}
+				return
+			}
+
+			var valErr *domain.ValidationError
+			if !errors.As(err, &valErr) {
+				t.Fatalf("expected ValidationError for %s, got %v", tc.wantField, err)
+			}
+			if valErr.Field != tc.wantField {
+				t.Fatalf("expected error field %q, got %q", tc.wantField, valErr.Field)
+			}
+		})
+	}
+}

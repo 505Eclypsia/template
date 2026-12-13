@@ -2,6 +2,7 @@ package middleware_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,10 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/505Eclypsia/template/internal/http/middleware"
 )
@@ -114,4 +119,72 @@ func TestChain_ServerErrorIsLoggedAsError(t *testing.T) {
 
 	e := findEntry(t, logEntries(t, logs), "request handled")
 	assert.Equal(t, "ERROR", e["level"])
+}
+
+func collectActiveRequestValue(
+	t *testing.T,
+	reader *sdkmetric.ManualReader,
+	route string,
+) (int64, bool) {
+	t.Helper()
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "http.server.active_requests" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			require.True(t, ok)
+			for _, dp := range sum.DataPoints {
+				mVal, mOK := dp.Attributes.Value(attribute.Key("http.request.method"))
+				rVal, rOK := dp.Attributes.Value(attribute.Key("http.route"))
+				if mOK && rOK && mVal.AsString() == http.MethodGet && rVal.AsString() == route {
+					return dp.Value, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func TestChain_ActiveRequestsIncludesRoutePattern(t *testing.T) {
+	const routePattern = "/trips/{id}"
+
+	prevMP := otel.GetMeterProvider()
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(mp)
+	defer func() {
+		otel.SetMeterProvider(prevMP)
+		_ = mp.Shutdown(context.Background())
+	}()
+
+	var inFlightValue int64
+	var inFlightFound bool
+	r, _ := newRouter(func(w http.ResponseWriter, _ *http.Request) {
+		inFlightValue, inFlightFound = collectActiveRequestValue(t, reader, routePattern)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/trips/42", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	require.True(t, inFlightFound)
+	assert.Equal(t, int64(1), inFlightValue)
+
+	afterValue, afterFound := collectActiveRequestValue(t, reader, routePattern)
+	require.True(t, afterFound)
+	assert.Equal(t, int64(0), afterValue)
+
+	recUnmatched := httptest.NewRecorder()
+	r.ServeHTTP(recUnmatched, httptest.NewRequest(http.MethodGet, "/no/such/path", nil))
+	require.Equal(t, http.StatusNotFound, recUnmatched.Code)
+
+	unmatchedValue, unmatchedFound := collectActiveRequestValue(t, reader, "unmatched")
+	require.True(t, unmatchedFound)
+	assert.Equal(t, int64(0), unmatchedValue)
 }
