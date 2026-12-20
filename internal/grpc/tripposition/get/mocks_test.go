@@ -42,17 +42,17 @@ func (m *MockuseCase) EXPECT() *MockuseCaseMockRecorder {
 	return m.recorder
 }
 
-// GetTripPositions mocks base method.
-func (m *MockuseCase) GetTripPositions(ctx context.Context, tripID uuid.UUID) ([]model.TripPosition, error) {
+// ListTripPositions mocks base method.
+func (m *MockuseCase) ListTripPositions(ctx context.Context, tripID uuid.UUID, filter model.TripPositionFilter) ([]model.TripPosition, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GetTripPositions", ctx, tripID)
+	ret := m.ctrl.Call(m, "ListTripPositions", ctx, tripID, filter)
 	ret0, _ := ret[0].([]model.TripPosition)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// GetTripPositions indicates an expected call of GetTripPositions.
-func (mr *MockuseCaseMockRecorder) GetTripPositions(ctx, tripID any) *gomock.Call {
+// ListTripPositions indicates an expected call of ListTripPositions.
+func (mr *MockuseCaseMockRecorder) ListTripPositions(ctx, tripID, filter any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTripPositions", reflect.TypeOf((*MockuseCase)(nil).GetTripPositions), ctx, tripID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListTripPositions", reflect.TypeOf((*MockuseCase)(nil).ListTripPositions), ctx, tripID, filter)
 }

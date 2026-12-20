@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	defaultWorkerQueueSize = 64
-	defaultCommitTimeout   = 5 * time.Second
-	defaultLagQueryTimeout = 2 * time.Second
+	defaultWorkerQueueSize    = 64
+	defaultCommitTimeout      = 5 * time.Second
+	defaultLagQueryTimeout    = 2 * time.Second
+	defaultPauseRetryInterval = time.Second
 )
 
 type recordHandler interface {
@@ -27,9 +28,33 @@ type recordCommitter interface {
 	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
 }
 
+type partitionController interface {
+	PauseFetchPartitions(topicPartitions map[string][]int32) map[string][]int32
+	ResumeFetchPartitions(topicPartitions map[string][]int32)
+	SetOffsets(setOffsets map[string]map[int32]kgo.EpochOffset)
+}
+
 type partitionWorker struct {
-	ch   chan *kgo.Record
-	done chan struct{}
+	ch       chan *kgo.Record
+	stopCh   chan struct{}
+	done     chan struct{}
+	drain    atomic.Bool
+	aborted  atomic.Bool
+	stopOnce sync.Once
+}
+
+func (w *partitionWorker) closeStop() {
+	w.stopOnce.Do(func() {
+		close(w.stopCh)
+	})
+}
+
+type pausedPartition struct {
+	topic     string
+	partition int32
+	epoch     int32
+	offset    int64
+	resumeAt  time.Time
 }
 
 type ConsumerConfig struct {
@@ -40,23 +65,27 @@ type ConsumerConfig struct {
 }
 
 type Consumer struct {
-	client    *kgo.Client
-	committer recordCommitter
-	admin     *kadm.Client
-	handler   recordHandler
-	topic     string
-	group     string
-	logger    *slog.Logger
+	client             *kgo.Client
+	committer          recordCommitter
+	controller         partitionController
+	admin              *kadm.Client
+	handler            recordHandler
+	topic              string
+	group              string
+	logger             *slog.Logger
+	pauseRetryInterval time.Duration
 
 	mu       sync.Mutex
 	started  bool
 	workCtx  context.Context
 	workers  map[string]*partitionWorker
+	paused   map[string]pausedPartition
 	closed   atomic.Bool
 	stopping atomic.Bool
 
 	assignedOnce sync.Once
 	assignedCh   chan struct{}
+	resumeWake   chan struct{}
 
 	pollCancel context.CancelFunc
 	workCancel context.CancelFunc
@@ -82,12 +111,15 @@ func NewConsumer(cfg ConsumerConfig, handler recordHandler, logger *slog.Logger)
 	}
 
 	c := &Consumer{
-		handler:    handler,
-		topic:      cfg.Topic,
-		group:      cfg.Group,
-		logger:     logger.With("topic", cfg.Topic, "group", cfg.Group),
-		workers:    make(map[string]*partitionWorker),
-		assignedCh: make(chan struct{}),
+		handler:            handler,
+		topic:              cfg.Topic,
+		group:              cfg.Group,
+		logger:             logger.With("topic", cfg.Topic, "group", cfg.Group),
+		pauseRetryInterval: defaultPauseRetryInterval,
+		workers:            make(map[string]*partitionWorker),
+		paused:             make(map[string]pausedPartition),
+		assignedCh:         make(chan struct{}),
+		resumeWake:         make(chan struct{}, 1),
 	}
 
 	opts := []kgo.Opt{
@@ -95,6 +127,7 @@ func NewConsumer(cfg ConsumerConfig, handler recordHandler, logger *slog.Logger)
 		kgo.ConsumerGroup(cfg.Group),
 		kgo.ConsumeTopics(cfg.Topic),
 		kgo.DisableAutoCommit(),
+		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsAssigned(c.onPartitionsAssigned),
 		kgo.OnPartitionsRevoked(c.onPartitionsRevoked),
 		kgo.OnPartitionsLost(c.onPartitionsRevoked),
@@ -110,19 +143,23 @@ func NewConsumer(cfg ConsumerConfig, handler recordHandler, logger *slog.Logger)
 
 	c.client = client
 	c.committer = client
+	c.controller = client
 	c.admin = kadm.NewClient(client)
 	return c, nil
 }
 
 func newConsumerForTest(committer recordCommitter, handler recordHandler) *Consumer {
 	return &Consumer{
-		committer:  committer,
-		handler:    handler,
-		topic:      "trip.commands.v1",
-		group:      "trip-service",
-		logger:     slog.New(slog.DiscardHandler),
-		workers:    make(map[string]*partitionWorker),
-		assignedCh: make(chan struct{}),
+		committer:          committer,
+		handler:            handler,
+		topic:              "trip.commands.v1",
+		group:              "trip-service",
+		logger:             slog.New(slog.DiscardHandler),
+		pauseRetryInterval: defaultPauseRetryInterval,
+		workers:            make(map[string]*partitionWorker),
+		paused:             make(map[string]pausedPartition),
+		assignedCh:         make(chan struct{}),
+		resumeWake:         make(chan struct{}, 1),
 	}
 }
 
@@ -140,8 +177,9 @@ func (c *Consumer) Start(ctx context.Context) {
 	c.workCancel = workCancel
 	c.mu.Unlock()
 
-	c.pollWG.Add(1)
+	c.pollWG.Add(2)
 	go c.runPollLoop(pollCtx)
+	go c.runResumeLoop(pollCtx)
 
 	c.logger.Info("kafka consumer started")
 }
@@ -222,6 +260,7 @@ func (c *Consumer) runPollLoop(pollCtx context.Context) {
 	for {
 		fetches := c.client.PollFetches(pollCtx)
 		if fetches.IsClientClosed() || pollCtx.Err() != nil {
+			c.client.AllowRebalance()
 			return
 		}
 
@@ -242,7 +281,76 @@ func (c *Consumer) runPollLoop(pollCtx context.Context) {
 			}
 			c.dispatchRecord(pollCtx, rec)
 		})
+		c.client.AllowRebalance()
 	}
+}
+
+func (c *Consumer) runResumeLoop(pollCtx context.Context) {
+	defer c.pollWG.Done()
+
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+
+	for {
+		wait := c.resumeExpiredPartitions(time.Now())
+		var timerCh <-chan time.Time
+		if wait > 0 {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(wait)
+			timerCh = timer.C
+		}
+
+		select {
+		case <-pollCtx.Done():
+			return
+		case <-c.resumeWake:
+		case <-timerCh:
+		}
+	}
+}
+
+func (c *Consumer) resumeExpiredPartitions(now time.Time) time.Duration {
+	var toResume []pausedPartition
+	var nextWait time.Duration
+
+	c.mu.Lock()
+	for tp, p := range c.paused {
+		if !now.Before(p.resumeAt) {
+			delete(c.paused, tp)
+			toResume = append(toResume, p)
+			continue
+		}
+		wait := p.resumeAt.Sub(now)
+		if nextWait == 0 || wait < nextWait {
+			nextWait = wait
+		}
+	}
+	c.mu.Unlock()
+
+	if c.controller != nil && len(toResume) > 0 && !c.stopping.Load() {
+		offsets := make(map[string]map[int32]kgo.EpochOffset, len(toResume))
+		parts := make(map[string][]int32, len(toResume))
+		for _, p := range toResume {
+			if offsets[p.topic] == nil {
+				offsets[p.topic] = make(map[int32]kgo.EpochOffset)
+			}
+			offsets[p.topic][p.partition] = kgo.EpochOffset{
+				Epoch:  p.epoch,
+				Offset: p.offset,
+			}
+			parts[p.topic] = append(parts[p.topic], p.partition)
+		}
+		c.controller.SetOffsets(offsets)
+		c.controller.ResumeFetchPartitions(parts)
+	}
+
+	return nextWait
 }
 
 func (c *Consumer) onPartitionsAssigned(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
@@ -279,11 +387,19 @@ func (c *Consumer) onPartitionsAssigned(_ context.Context, _ *kgo.Client, assign
 
 func (c *Consumer) onPartitionsRevoked(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
 	var toStop []*partitionWorker
+	var toResume map[string][]int32
 
 	c.mu.Lock()
 	for topic, partitions := range revoked {
 		for _, part := range partitions {
 			tp := partitionKey(topic, part)
+			if _, paused := c.paused[tp]; paused {
+				delete(c.paused, tp)
+				if toResume == nil {
+					toResume = make(map[string][]int32)
+				}
+				toResume[topic] = append(toResume[topic], part)
+			}
 			if w, exists := c.workers[tp]; exists {
 				delete(c.workers, tp)
 				toStop = append(toStop, w)
@@ -293,10 +409,14 @@ func (c *Consumer) onPartitionsRevoked(_ context.Context, _ *kgo.Client, revoked
 	c.mu.Unlock()
 
 	for _, w := range toStop {
-		close(w.ch)
+		w.drain.Store(true)
+		w.closeStop()
 	}
 	for _, w := range toStop {
 		<-w.done
+	}
+	if c.controller != nil && len(toResume) > 0 {
+		c.controller.ResumeFetchPartitions(toResume)
 	}
 }
 
@@ -304,6 +424,10 @@ func (c *Consumer) dispatchRecord(ctx context.Context, rec *kgo.Record) {
 	tp := partitionKey(rec.Topic, rec.Partition)
 
 	c.mu.Lock()
+	if _, paused := c.paused[tp]; paused {
+		c.mu.Unlock()
+		return
+	}
 	w, exists := c.workers[tp]
 	if !exists && !c.stopping.Load() {
 		workCtx := c.workCtx
@@ -320,14 +444,16 @@ func (c *Consumer) dispatchRecord(ctx context.Context, rec *kgo.Record) {
 
 	select {
 	case w.ch <- rec:
+	case <-w.stopCh:
 	case <-ctx.Done():
 	}
 }
 
 func (c *Consumer) startWorkerLocked(workCtx context.Context, tp string) *partitionWorker {
 	w := &partitionWorker{
-		ch:   make(chan *kgo.Record, defaultWorkerQueueSize),
-		done: make(chan struct{}),
+		ch:     make(chan *kgo.Record, defaultWorkerQueueSize),
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 	c.workers[tp] = w
 	c.workersWG.Add(1)
@@ -343,31 +469,102 @@ func (c *Consumer) runPartitionWorker(workCtx context.Context, w *partitionWorke
 	defer c.workersWG.Done()
 	defer close(w.done)
 
-	for rec := range w.ch {
-		if c.stopping.Load() {
+	for {
+		select {
+		case <-w.stopCh:
+			if w.drain.Load() && !w.aborted.Load() && !c.stopping.Load() {
+				c.drainWorker(workCtx, w)
+			}
+			return
+		case rec := <-w.ch:
+			if !c.processRecord(workCtx, w, rec) {
+				return
+			}
+		}
+	}
+}
+
+func (c *Consumer) drainWorker(workCtx context.Context, w *partitionWorker) {
+	for {
+		select {
+		case rec := <-w.ch:
+			if !c.processRecord(workCtx, w, rec) {
+				return
+			}
+		default:
 			return
 		}
+	}
+}
 
-		if err := c.handler.Handle(workCtx, rec); err != nil {
-			c.logger.ErrorContext(workCtx, "handle kafka record",
+func (c *Consumer) processRecord(workCtx context.Context, w *partitionWorker, rec *kgo.Record) bool {
+	if c.stopping.Load() {
+		return false
+	}
+
+	if err := c.handler.Handle(workCtx, rec); err != nil {
+		c.logger.ErrorContext(workCtx, "handle kafka record",
+			"partition", rec.Partition,
+			"offset", rec.Offset,
+			"error", err,
+		)
+		if !c.stopping.Load() && workCtx.Err() == nil {
+			c.failPartition(w, rec)
+		}
+		return false
+	}
+
+	if c.committer != nil {
+		commitCtx, cancel := context.WithTimeout(workCtx, defaultCommitTimeout)
+		if err := c.committer.CommitRecords(commitCtx, rec); err != nil {
+			c.logger.ErrorContext(workCtx, "commit kafka record offset",
 				"partition", rec.Partition,
 				"offset", rec.Offset,
 				"error", err,
 			)
-			continue
 		}
+		cancel()
+	}
 
-		if c.committer != nil {
-			commitCtx, cancel := context.WithTimeout(workCtx, defaultCommitTimeout)
-			if err := c.committer.CommitRecords(commitCtx, rec); err != nil {
-				c.logger.ErrorContext(workCtx, "commit kafka record offset",
-					"partition", rec.Partition,
-					"offset", rec.Offset,
-					"error", err,
-				)
-			}
-			cancel()
+	return true
+}
+
+func (c *Consumer) failPartition(w *partitionWorker, rec *kgo.Record) {
+	tp := partitionKey(rec.Topic, rec.Partition)
+
+	w.aborted.Store(true)
+	w.closeStop()
+
+	c.mu.Lock()
+	if cur, exists := c.workers[tp]; exists && cur == w {
+		delete(c.workers, tp)
+	}
+	if !c.stopping.Load() {
+		c.paused[tp] = pausedPartition{
+			topic:     rec.Topic,
+			partition: rec.Partition,
+			epoch:     rec.LeaderEpoch,
+			offset:    rec.Offset,
+			resumeAt:  time.Now().Add(c.pauseRetryInterval),
 		}
+	}
+	c.mu.Unlock()
+
+	if c.controller != nil {
+		c.controller.PauseFetchPartitions(map[string][]int32{rec.Topic: {rec.Partition}})
+		c.controller.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+			rec.Topic: {
+				rec.Partition: {
+					Epoch:  rec.LeaderEpoch,
+					Offset: rec.Offset,
+				},
+			},
+		})
+	}
+
+	select {
+	case c.resumeWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -381,6 +578,6 @@ func (c *Consumer) closeAllWorkerChannels() {
 	c.mu.Unlock()
 
 	for _, w := range toClose {
-		close(w.ch)
+		w.closeStop()
 	}
 }

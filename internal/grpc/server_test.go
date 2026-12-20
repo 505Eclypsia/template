@@ -64,11 +64,15 @@ func (s *stubPosCreateUC) Create(ctx context.Context, p *model.TripPosition) (*m
 }
 
 type stubPosGetUC struct {
-	fn func(context.Context, uuid.UUID) ([]model.TripPosition, error)
+	fn func(context.Context, uuid.UUID, model.TripPositionFilter) ([]model.TripPosition, error)
 }
 
-func (s *stubPosGetUC) GetTripPositions(ctx context.Context, tripID uuid.UUID) ([]model.TripPosition, error) {
-	return s.fn(ctx, tripID)
+func (s *stubPosGetUC) ListTripPositions(
+	ctx context.Context,
+	tripID uuid.UUID,
+	filter model.TripPositionFilter,
+) ([]model.TripPosition, error) {
+	return s.fn(ctx, tripID, filter)
 }
 
 type serverDeps struct {
@@ -299,7 +303,7 @@ func TestTripService_AddAndListPositions(t *testing.T) {
 			},
 		},
 		listPosUC: &stubPosGetUC{
-			fn: func(_ context.Context, id uuid.UUID) ([]model.TripPosition, error) {
+			fn: func(_ context.Context, id uuid.UUID, _ model.TripPositionFilter) ([]model.TripPosition, error) {
 				if id != tripID {
 					return nil, domain.ErrTripNotFound
 				}
@@ -333,4 +337,11 @@ func TestTripService_AddAndListPositions(t *testing.T) {
 
 	_, err = client.ListPositions(context.Background(), &tripv1.ListPositionsRequest{TripId: uuid.NewString()})
 	assert.Equal(t, codes.NotFound, status.Code(err))
+
+	_, err = client.ListPositions(context.Background(), &tripv1.ListPositionsRequest{
+		TripId: tripID.String(),
+		From:   timestamppb.New(now.Add(time.Minute)),
+		To:     timestamppb.New(now),
+	})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }

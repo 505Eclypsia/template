@@ -10,5 +10,5 @@ import (
 )
 
 type useCase interface {
-	GetTripPositions(ctx context.Context, tripID uuid.UUID) ([]model.TripPosition, error)
+	ListTripPositions(ctx context.Context, tripID uuid.UUID, filter model.TripPositionFilter) ([]model.TripPosition, error)
 }

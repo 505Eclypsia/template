@@ -61,7 +61,15 @@ func (t *TripRepo) GetTripByID(ctx context.Context, id uuid.UUID) (*model.Trip, 
 }
 
 func (t *TripRepo) GetTripPositions(ctx context.Context, tripID uuid.UUID) ([]model.TripPosition, error) {
-	query, args, err := psql.Select(
+	return t.ListTripPositions(ctx, tripID, model.TripPositionFilter{})
+}
+
+func (t *TripRepo) ListTripPositions(
+	ctx context.Context,
+	tripID uuid.UUID,
+	filter model.TripPositionFilter,
+) ([]model.TripPosition, error) {
+	builder := psql.Select(
 		"id",
 		"trip_id",
 		"latitude",
@@ -70,8 +78,20 @@ func (t *TripRepo) GetTripPositions(ctx context.Context, tripID uuid.UUID) ([]mo
 	).
 		From("trip_positions").
 		Where(sq.Eq{"trip_id": tripID}).
-		OrderBy("recorded_at ASC", "id ASC").
-		ToSql()
+		OrderBy("recorded_at ASC", "id ASC")
+
+	if filter.From != nil {
+		builder = builder.Where(sq.GtOrEq{"recorded_at": *filter.From})
+	}
+	if filter.To != nil {
+		builder = builder.Where(sq.LtOrEq{"recorded_at": *filter.To})
+	}
+	if filter.Limit > 0 {
+		//nolint:gosec // filter.Limit > 0 проверен выше
+		builder = builder.Limit(uint64(filter.Limit))
+	}
+
+	query, args, err := builder.ToSql()
 	if err != nil {
 		return nil, fmt.Errorf("query making: %w", err)
 	}
