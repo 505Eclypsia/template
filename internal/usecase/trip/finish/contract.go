@@ -24,4 +24,8 @@ type (
 	metrics interface {
 		IncTripsCompleted(ctx context.Context)
 	}
+
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, trip *model.Trip) error
+	}
 )

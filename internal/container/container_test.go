@@ -62,8 +62,11 @@ func TestShutdownComponents_SuccessOrder(t *testing.T) {
 	err := shutdownComponents(
 		context.Background(),
 		&fakeServer{onEnd: func() { record("http") }},
+		&fakeServer{onEnd: func() { record("grpc") }},
 		&fakeWorker{onEnd: func() { record("worker") }},
+		&fakeWorker{onEnd: func() { record("kafka_consumer") }},
 		&fakeCloser{onClose: func() { record("push") }},
+		&fakeCloser{onClose: func() { record("kafka_producer") }},
 		&fakeCloser{onClose: func() { record("pool") }},
 		func(_ context.Context) error {
 			record("telemetry")
@@ -71,24 +74,31 @@ func TestShutdownComponents_SuccessOrder(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"http", "worker", "push", "telemetry", "pool"}, order)
+	assert.Equal(t, []string{"http", "grpc", "worker", "kafka_consumer", "push", "kafka_producer", "telemetry", "pool"}, order)
 }
 
 func TestShutdownComponents_ReturnsJoinedErrors(t *testing.T) {
 	errHTTP := errors.New("http failed")
+	errGRPC := errors.New("grpc failed")
 	errWorker := errors.New("worker failed")
+	errConsumer := errors.New("consumer failed")
 	errTele := errors.New("tele failed")
 
 	err := shutdownComponents(
 		context.Background(),
 		&fakeServer{err: errHTTP},
+		&fakeServer{err: errGRPC},
 		&fakeWorker{err: errWorker},
+		&fakeWorker{err: errConsumer},
+		&fakeCloser{},
 		&fakeCloser{},
 		&fakeCloser{},
 		func(_ context.Context) error { return errTele },
 	)
 	require.ErrorIs(t, err, errHTTP)
+	require.ErrorIs(t, err, errGRPC)
 	require.ErrorIs(t, err, errWorker)
+	require.ErrorIs(t, err, errConsumer)
 	require.ErrorIs(t, err, errTele)
 }
 
@@ -107,7 +117,10 @@ func TestShutdownComponents_BusyPoolRespectsDeadline(t *testing.T) {
 	err := shutdownComponents(
 		ctx,
 		&fakeServer{},
+		&fakeServer{},
 		&fakeWorker{},
+		&fakeWorker{},
+		&fakeCloser{},
 		&fakeCloser{},
 		&fakeCloser{onClose: func() {
 			defer close(poolDone)

@@ -125,3 +125,37 @@ func TestRepository_PositionsRollbackWhenTripCompleted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, positions)
 }
+
+func TestRepository_ListTripPositions_FilterAndLimit(t *testing.T) {
+	ctx := context.Background()
+	pool := integrationPool(t)
+	repo := repoTrip.NewTripRepo(pool, 3*time.Second)
+
+	startedAt := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	tripID := insertTrip(t, pool, "active", startedAt, nil)
+
+	t1 := startedAt.Add(time.Minute)
+	t2 := startedAt.Add(2 * time.Minute)
+	t3 := startedAt.Add(3 * time.Minute)
+	t4 := startedAt.Add(4 * time.Minute)
+
+	for _, ts := range []time.Time{t1, t2, t3, t4} {
+		_, err := repo.CreateTripPosition(ctx, model.TripPosition{
+			TripID:     tripID,
+			Latitude:   59.93,
+			Longitude:  30.31,
+			RecordedAt: ts,
+		})
+		require.NoError(t, err)
+	}
+
+	got, err := repo.ListTripPositions(ctx, tripID, model.TripPositionFilter{
+		From:  &t2,
+		To:    &t4,
+		Limit: 2,
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.True(t, t2.Equal(got[0].RecordedAt))
+	assert.True(t, t3.Equal(got[1].RecordedAt))
+}

@@ -17,6 +17,9 @@ type (
 		AddTripIdempotencyKey(ctx context.Context, tIK model.TripIdempotencyKey) error
 		GetTripByID(ctx context.Context, id uuid.UUID) (*model.Trip, error)
 		LockIdempotencyKey(ctx context.Context, id uuid.UUID) error
+		LockCommand(ctx context.Context, commandID uuid.UUID) error
+		HasProcessedCommand(ctx context.Context, commandID uuid.UUID) (bool, error)
+		TryMarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (bool, error)
 	}
 
 	txManager interface {
