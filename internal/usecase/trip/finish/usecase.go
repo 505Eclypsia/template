@@ -14,10 +14,11 @@ type UseCase struct {
 	repo      tripRepository
 	txManager txManager
 	metrics   metrics
+	publisher eventPublisher
 }
 
-func New(repo tripRepository, txManager txManager, metrics metrics) *UseCase {
-	return &UseCase{repo: repo, txManager: txManager, metrics: metrics}
+func New(repo tripRepository, txManager txManager, metrics metrics, publisher eventPublisher) *UseCase {
+	return &UseCase{repo: repo, txManager: txManager, metrics: metrics, publisher: publisher}
 }
 
 func (uc *UseCase) Finish(ctx context.Context, id uuid.UUID, changedAt time.Time) (*model.Trip, error) {
@@ -62,5 +63,8 @@ func (uc *UseCase) Finish(ctx context.Context, id uuid.UUID, changedAt time.Time
 	tripModel.FinishedAt = domainTrip.FinishedAt
 
 	uc.metrics.IncTripsCompleted(ctx)
+	if uc.publisher != nil {
+		_ = uc.publisher.PublishTripCompleted(ctx, tripModel)
+	}
 	return tripModel, nil
 }

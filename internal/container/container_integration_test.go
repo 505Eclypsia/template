@@ -49,7 +49,10 @@ func TestShutdownComponents_RealBusyPgxPoolRespectsDeadline(t *testing.T) {
 	err = shutdownComponents(
 		ctx,
 		&fakeServer{},
+		&fakeServer{},
 		&fakeWorker{},
+		&fakeWorker{},
+		&fakeCloser{},
 		&fakeCloser{},
 		trackedCloser{c: pool, done: poolDone},
 		func(_ context.Context) error { return nil },

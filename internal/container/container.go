@@ -5,14 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/505Eclypsia/template/internal/config"
+	"github.com/505Eclypsia/template/internal/consumer/tripcommands"
 	"github.com/505Eclypsia/template/internal/gateway/push"
 	"github.com/505Eclypsia/template/internal/generated/api"
+	appGRPC "github.com/505Eclypsia/template/internal/grpc"
+	tripCreateGRPC "github.com/505Eclypsia/template/internal/grpc/trip/create"
+	tripFinishGRPC "github.com/505Eclypsia/template/internal/grpc/trip/finish"
+	tripGetGRPC "github.com/505Eclypsia/template/internal/grpc/trip/get"
+	tripPosCreateGRPC "github.com/505Eclypsia/template/internal/grpc/tripposition/create"
+	tripPosGetGRPC "github.com/505Eclypsia/template/internal/grpc/tripposition/get"
 	appHTTP "github.com/505Eclypsia/template/internal/http"
 	appMiddleware "github.com/505Eclypsia/template/internal/http/middleware"
 	tripCreateHTTP "github.com/505Eclypsia/template/internal/http/trip/create"
@@ -20,6 +28,7 @@ import (
 	tripGetHTTP "github.com/505Eclypsia/template/internal/http/trip/get"
 	tripPosCreateHTTP "github.com/505Eclypsia/template/internal/http/tripposition/create"
 	tripPosGetHTTP "github.com/505Eclypsia/template/internal/http/tripposition/get"
+	"github.com/505Eclypsia/template/internal/infra/kafka"
 	"github.com/505Eclypsia/template/internal/infra/postgres"
 	"github.com/505Eclypsia/template/internal/infra/postgres/transaction"
 	"github.com/505Eclypsia/template/internal/infra/telemetry"
@@ -33,9 +42,11 @@ import (
 )
 
 type Container struct {
-	Server   *http.Server
-	Shutdown func(context.Context) error
-	Logger   *slog.Logger
+	Server       *http.Server
+	GRPCServer   *appGRPC.Server
+	GRPCListener net.Listener
+	Shutdown     func(context.Context) error
+	Logger       *slog.Logger
 
 	PositionsWorker *positions.Worker
 }
@@ -58,7 +69,12 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 
 	txManager := transaction.NewTxManager(pool)
 	repo := tripRepo.NewTripRepo(pool, cfg.DatabaseQueryTimeout)
-	pushClient := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout)
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, logger, telemetry.Metrics)
+	if err != nil {
+		pool.Close()
+		_ = teleShutdown(ctx)
+		return nil, fmt.Errorf("push gateway setup: %w", err)
+	}
 
 	positionsWorker, err := positions.New(
 		positions.Config{
@@ -88,11 +104,74 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		return nil, fmt.Errorf("register position gauges: %w", err)
 	}
 
+	kafkaProducer, err := kafka.NewProducer(
+		cfg.BrokerBrokers,
+		cfg.TripEventsTopic,
+		cfg.BrokerPublishTimeout,
+		logger,
+		telemetry.Metrics,
+	)
+	if err != nil {
+		if gaugeReg != nil {
+			_ = gaugeReg.Unregister()
+		}
+		pushClient.Close()
+		pool.Close()
+		_ = teleShutdown(ctx)
+		return nil, fmt.Errorf("kafka producer setup: %w", err)
+	}
+
 	createUC := tripCreateUC.New(repo, txManager, telemetry.Metrics)
 	getUC := tripGetUC.New(repo)
-	finishUC := tripFinishUC.New(repo, txManager, telemetry.Metrics)
+	finishUC := tripFinishUC.New(repo, txManager, telemetry.Metrics, kafkaProducer)
 	createPosUC := tripPosCreateUC.New(repo, txManager, positionsWorker, telemetry.Metrics)
 	listPosUC := tripPosGetUC.New(repo)
+
+	dlqSender, err := kafkaProducer.NewDLQSender(cfg.TripCommandsDLQTopic)
+	if err != nil {
+		if gaugeReg != nil {
+			_ = gaugeReg.Unregister()
+		}
+		kafkaProducer.Close()
+		pushClient.Close()
+		pool.Close()
+		_ = teleShutdown(ctx)
+		return nil, fmt.Errorf("kafka dlq sender setup: %w", err)
+	}
+
+	cmdHandler := tripcommands.New(createUC, dlqSender, logger, telemetry.Metrics)
+	cmdConsumer, err := kafka.NewConsumer(
+		kafka.ConsumerConfig{
+			Brokers: cfg.BrokerBrokers,
+			Topic:   cfg.TripCommandsTopic,
+			Group:   cfg.ConsumerGroup,
+		},
+		cmdHandler,
+		logger,
+	)
+	if err != nil {
+		if gaugeReg != nil {
+			_ = gaugeReg.Unregister()
+		}
+		kafkaProducer.Close()
+		pushClient.Close()
+		pool.Close()
+		_ = teleShutdown(ctx)
+		return nil, fmt.Errorf("kafka consumer setup: %w", err)
+	}
+
+	lagReg, err := telemetry.Metrics.RegisterConsumerLagGauge(cmdConsumer.Lag)
+	if err != nil {
+		_ = cmdConsumer.Stop(ctx)
+		if gaugeReg != nil {
+			_ = gaugeReg.Unregister()
+		}
+		kafkaProducer.Close()
+		pushClient.Close()
+		pool.Close()
+		_ = teleShutdown(ctx)
+		return nil, fmt.Errorf("register consumer lag gauge: %w", err)
+	}
 
 	createH := tripCreateHTTP.New(createUC, logger)
 	getH := tripGetHTTP.New(getUC, logger)
@@ -109,7 +188,34 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 		ErrorHandlerFunc: serverImpl.HandleAPIError,
 	})
 
+	grpcServer := appGRPC.NewServer(
+		tripCreateGRPC.New(createUC, logger),
+		tripGetGRPC.New(getUC, logger),
+		tripFinishGRPC.New(finishUC, logger),
+		tripPosCreateGRPC.New(createPosUC, logger),
+		tripPosGetGRPC.New(listPosUC, logger),
+		logger,
+		telemetry.Metrics,
+	)
+
+	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		if lagReg != nil {
+			_ = lagReg.Unregister()
+		}
+		if gaugeReg != nil {
+			_ = gaugeReg.Unregister()
+		}
+		_ = cmdConsumer.Stop(ctx)
+		kafkaProducer.Close()
+		pushClient.Close()
+		pool.Close()
+		_ = teleShutdown(ctx)
+		return nil, fmt.Errorf("listen grpc %s: %w", cfg.GRPCAddr, err)
+	}
+
 	positionsWorker.Start(ctx)
+	cmdConsumer.Start(ctx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -121,7 +227,12 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 	}
 
 	shutdownAll := func(sCtx context.Context) error {
-		return shutdownComponents(sCtx, httpServer, positionsWorker, pushClient, pool, func(tCtx context.Context) error {
+		return shutdownComponents(sCtx, httpServer, grpcServer, positionsWorker, cmdConsumer, pushClient, kafkaProducer, pool, func(tCtx context.Context) error {
+			if lagReg != nil {
+				defer func() {
+					_ = lagReg.Unregister()
+				}()
+			}
 			if gaugeReg != nil {
 				defer func() {
 					_ = gaugeReg.Unregister()
@@ -133,6 +244,8 @@ func New(ctx context.Context, cfg *config.Config) (*Container, error) {
 
 	return &Container{
 		Server:          httpServer,
+		GRPCServer:      grpcServer,
+		GRPCListener:    grpcListener,
 		Shutdown:        shutdownAll,
 		Logger:          logger,
 		PositionsWorker: positionsWorker,
@@ -153,9 +266,9 @@ type closer interface {
 
 func shutdownComponents(
 	sCtx context.Context,
-	httpServer serverShutdowner,
-	positionsWorker workerStopper,
-	pushClient, pool closer,
+	httpServer, grpcServer serverShutdowner,
+	positionsWorker, commandsConsumer workerStopper,
+	pushClient, kafkaProducer, pool closer,
 	teleShutdown func(context.Context) error,
 ) error {
 	done := make(chan error, 1)
@@ -165,10 +278,17 @@ func shutdownComponents(
 		if err := httpServer.Shutdown(sCtx); err != nil {
 			errs = append(errs, fmt.Errorf("http server: %w", err))
 		}
+		if err := grpcServer.Shutdown(sCtx); err != nil {
+			errs = append(errs, fmt.Errorf("grpc server: %w", err))
+		}
 		if err := positionsWorker.Stop(sCtx); err != nil {
 			errs = append(errs, fmt.Errorf("positions worker: %w", err))
 		}
+		if err := commandsConsumer.Stop(sCtx); err != nil {
+			errs = append(errs, fmt.Errorf("commands consumer: %w", err))
+		}
 		pushClient.Close()
+		kafkaProducer.Close()
 		if err := teleShutdown(sCtx); err != nil {
 			errs = append(errs, fmt.Errorf("telemetry: %w", err))
 		}

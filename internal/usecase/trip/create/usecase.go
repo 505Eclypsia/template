@@ -14,6 +14,8 @@ import (
 	"github.com/505Eclypsia/template/internal/model"
 )
 
+var errCommandAlreadyProcessed = errors.New("command already processed")
+
 type UseCase struct {
 	repo      tripRepository
 	txManager txManager
@@ -95,6 +97,72 @@ func (uc *UseCase) Create(ctx context.Context, trip *model.Trip, idempotencyKeyI
 
 	if existingTrip != nil {
 		return existingTrip, false, nil
+	}
+
+	uc.metrics.IncTripsCreated(ctx)
+	return trip, true, nil
+}
+
+func (uc *UseCase) CreateFromCommand(ctx context.Context, commandID uuid.UUID, trip *model.Trip) (*model.Trip, bool, error) {
+	if commandID == uuid.Nil {
+		return nil, false, &domain.ValidationError{Field: "command_id", Message: "command id must not be empty"}
+	}
+	if trip == nil {
+		return nil, false, &domain.ValidationError{Field: "trip", Message: "trip must not be nil"}
+	}
+	if err := validate(trip); err != nil {
+		return nil, false, err
+	}
+
+	trip.ID = uuid.New()
+	trip.StartedAt = time.Now().UTC()
+	trip.Status = domain.StatusActive
+
+	var duplicate bool
+
+	err := uc.txManager.Do(ctx, func(txCtx context.Context) error {
+		if err := uc.repo.LockCommand(txCtx, commandID); err != nil {
+			return err
+		}
+
+		processed, err := uc.repo.HasProcessedCommand(txCtx, commandID)
+		if err != nil {
+			return err
+		}
+		if processed {
+			duplicate = true
+			return nil
+		}
+
+		if err := uc.repo.Create(txCtx, *trip); err != nil {
+			return err
+		}
+
+		history := model.TripStatusHistory{
+			TripID:     trip.ID,
+			FromStatus: nil,
+			ToStatus:   domain.StatusActive,
+			ChangedAt:  trip.StartedAt,
+		}
+		if err := uc.repo.AddTripStatusHistory(txCtx, history); err != nil {
+			return err
+		}
+
+		alreadyProcessed, err := uc.repo.TryMarkCommandProcessed(txCtx, commandID, trip.ID)
+		if err != nil {
+			return err
+		}
+		if alreadyProcessed {
+			duplicate = true
+			return errCommandAlreadyProcessed
+		}
+		return nil
+	})
+	if errors.Is(err, errCommandAlreadyProcessed) || (err == nil && duplicate) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
 	}
 
 	uc.metrics.IncTripsCreated(ctx)

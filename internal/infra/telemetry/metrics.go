@@ -20,6 +20,13 @@ type BusinessMetrics struct {
 	staleChecks         metric.Int64Counter
 	positionRequests    metric.Int64Counter
 	positionReqDuration metric.Float64Histogram
+
+	// ЛР4
+	rpcServerDuration        metric.Float64Histogram
+	rpcClientDuration        metric.Float64Histogram
+	messagingPublishDuration metric.Float64Histogram
+	eventsPublished          metric.Int64Counter
+	commandsConsumed         metric.Int64Counter
 }
 
 var Metrics *BusinessMetrics
@@ -70,14 +77,57 @@ func InitBusinessMetrics() error {
 		return err
 	}
 
+	rpcServerDur, err := meter.Float64Histogram("rpc.server.duration",
+		metric.WithDescription("Duration of incoming gRPC server calls"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return err
+	}
+
+	rpcClientDur, err := meter.Float64Histogram("rpc.client.duration",
+		metric.WithDescription("Duration of outgoing gRPC client calls"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return err
+	}
+
+	publishDur, err := meter.Float64Histogram("messaging.publish.duration",
+		metric.WithDescription("Duration of publishing messages to Kafka"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return err
+	}
+
+	eventsPub, err := meter.Int64Counter("tripgo.events.published",
+		metric.WithDescription("Total number of published domain events"),
+	)
+	if err != nil {
+		return err
+	}
+
+	cmdsConsumed, err := meter.Int64Counter("tripgo.commands.consumed",
+		metric.WithDescription("Total number of consumed trip commands"),
+	)
+	if err != nil {
+		return err
+	}
+
 	Metrics = &BusinessMetrics{
-		meter:               meter,
-		tripsCreated:        created,
-		tripsCompleted:      completed,
-		positionsSaved:      saved,
-		staleChecks:         staleChecks,
-		positionRequests:    requests,
-		positionReqDuration: duration,
+		meter:                    meter,
+		tripsCreated:             created,
+		tripsCompleted:           completed,
+		positionsSaved:           saved,
+		staleChecks:              staleChecks,
+		positionRequests:         requests,
+		positionReqDuration:      duration,
+		rpcServerDuration:        rpcServerDur,
+		rpcClientDuration:        rpcClientDur,
+		messagingPublishDuration: publishDur,
+		eventsPublished:          eventsPub,
+		commandsConsumed:         cmdsConsumed,
 	}
 	return nil
 }
@@ -116,6 +166,73 @@ func (m *BusinessMetrics) RecordPositionRequestDuration(ctx context.Context, d t
 	if m != nil && m.positionReqDuration != nil {
 		m.positionReqDuration.Record(ctx, d.Seconds(), metric.WithAttributes(attribute.String("result", result)))
 	}
+}
+
+func (m *BusinessMetrics) RecordRPCServerDuration(ctx context.Context, d time.Duration, method, grpcCode string) {
+	if m != nil && m.rpcServerDuration != nil {
+		m.rpcServerDuration.Record(ctx, d.Seconds(), metric.WithAttributes(
+			attribute.String("rpc.method", method),
+			attribute.String("rpc.grpc.status_code", grpcCode),
+		))
+	}
+}
+
+func (m *BusinessMetrics) RecordRPCClientDuration(ctx context.Context, d time.Duration, method, grpcCode string) {
+	if m != nil && m.rpcClientDuration != nil {
+		m.rpcClientDuration.Record(ctx, d.Seconds(), metric.WithAttributes(
+			attribute.String("rpc.method", method),
+			attribute.String("rpc.grpc.status_code", grpcCode),
+		))
+	}
+}
+
+func (m *BusinessMetrics) RecordMessagingPublishDuration(ctx context.Context, d time.Duration, destination string) {
+	if m != nil && m.messagingPublishDuration != nil {
+		m.messagingPublishDuration.Record(ctx, d.Seconds(), metric.WithAttributes(
+			attribute.String("messaging.destination.name", destination),
+		))
+	}
+}
+
+func (m *BusinessMetrics) IncEventsPublished(ctx context.Context, eventType, result string) {
+	if m != nil && m.eventsPublished != nil {
+		m.eventsPublished.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("event_type", eventType),
+			attribute.String("result", result),
+		))
+	}
+}
+
+func (m *BusinessMetrics) IncCommandsConsumed(ctx context.Context, result string) {
+	if m != nil && m.commandsConsumed != nil {
+		m.commandsConsumed.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("result", result),
+		))
+	}
+}
+
+func (m *BusinessMetrics) RegisterConsumerLagGauge(lag func(context.Context) int64) (metric.Registration, error) {
+	if m == nil || m.meter == nil {
+		return nil, nil
+	}
+
+	lagGauge, err := m.meter.Int64ObservableGauge(
+		"tripgo.consumer.lag",
+		metric.WithDescription("Current Kafka consumer group lag across topic partitions"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return m.meter.RegisterCallback(
+		func(ctx context.Context, o metric.Observer) error {
+			if lag != nil {
+				o.ObserveInt64(lagGauge, lag(ctx))
+			}
+			return nil
+		},
+		lagGauge,
+	)
 }
 
 func (m *BusinessMetrics) RegisterPositionGauges(

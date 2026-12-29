@@ -54,3 +54,9 @@ type StaleTrip struct {
 	DriverID       uuid.UUID
 	LastActivityAt time.Time
 }
+
+type TripPositionFilter struct {
+	From  *time.Time
+	To    *time.Time
+	Limit int32
+}

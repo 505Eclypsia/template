@@ -103,3 +103,59 @@ go test -race ./...
 make test-integration
 make lint
 ```
+
+## Лабораторная работа 4: gRPC и события
+
+Сервис получил внешний gRPC-транспорт, переведённый на gRPC клиент Push Service и событийную интеграцию с Redpanda/Kafka (`franz-go`).
+
+### 1. Перевод Push Service с HTTP на gRPC
+
+- Пакет `internal/gateway/push` переписан на вызов `tripgo.push.v1.PushService/SendPush` по `PUSH_GRPC_ADDR` с таймаутом `PUSH_REQUEST_TIMEOUT`.
+- Подключён `otelgrpc.NewClientHandler` для проброса `W3C TraceContext` в метаданных gRPC; длительность клиентских вызовов пишется в `rpc.client.duration` (атрибуты `rpc.method`, `rpc.grpc.status_code`).
+- Слои `internal/usecase` и `internal/worker` при этом **не менялись** — пул воркеров продолжает работать через тот же интерфейс `pusher`.
+
+### 2. gRPC-сервер `TripService`
+
+Поднимается на `GRPC_ADDR` (по умолчанию `:9091`) параллельно с HTTP-сервером, переиспользуя те же usecase-сценарии:
+
+- `CreateTrip`
+- `GetTrip`
+- `FinishTrip`
+- `AddPosition`
+- `ListPositions`
+- Системные сервисы: `grpc.health.v1.Health` и gRPC Server Reflection (`reflection`).
+
+#### Маппинг доменных ошибок в gRPC-коды
+
+| Доменная ошибка | gRPC-код | Комментарий |
+|---|---|---|
+| `*domain.ValidationError` | `InvalidArgument` | Невалидный UUID, координаты вне диапазона, отрицательная цена |
+| `domain.ErrTripNotFound` | `NotFound` | Поездка не найдена |
+| `domain.ErrTripCompleted` | `FailedPrecondition` | Операция запрещена для завершённой поездки |
+| `domain.ErrDriverBusy` | `AlreadyExists` | У водителя уже есть активная поездка |
+| `domain.ErrIdempotencyConflict` | `AlreadyExists` | Конфликт ключа идемпотентности |
+| Прочие ошибки / паника | `Internal` | Внутренние детали скрыты от клиента, ошибка/стек пишутся в лог |
+
+### 3. Kafka / Redpanda: Producer, Consumer и DLQ
+
+#### Топики и контракты
+
+| Назначение | Топик | Ключ | Заголовки |
+|---|---|---|---|
+| Событие завершения поездки | `trip.events.v1` | `trip_id` | `event_type=trip.completed`, `event_id`, `content-type: application/json`, trace-контекст |
+| Команда создания поездки | `trip.commands.v1` | `driver_id` | `content-type: application/json` |
+| Dead Letter Queue | `trip.commands.v1.dlq` | исходный ключ | `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at` |
+
+
+### 4. Переменные окружения
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `GRPC_ADDR` | `:9091` | Адрес и порт gRPC-сервера |
+| `PUSH_GRPC_ADDR` | — | Адрес gRPC-сервера Push Service |
+| `BROKER_BROKERS` | `localhost:19092` | Список брокеров Kafka через запятую |
+| `TRIP_EVENTS_TOPIC` | `trip.events.v1` | Топик исходящих событий |
+| `TRIP_COMMANDS_TOPIC` | `trip.commands.v1` | Топик входящих команд |
+| `TRIP_COMMANDS_DLQ_TOPIC` | `trip.commands.v1.dlq` | Топик DLQ для невалидных команд |
+| `CONSUMER_GROUP` | `trip-service` | Имя consumer-группы |
+| `BROKER_PUBLISH_TIMEOUT` | `3s` | Таймаут синхронной публикации в брокер |
